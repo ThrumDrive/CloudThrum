@@ -1,0 +1,167 @@
+"""Tests for profile abstraction, preflight checks, and process inspection."""
+
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from cloudthrum.core.process_check import (
+    PgrepProcessInspector,
+    ProcessCheckResult,
+    ProcessCheckStatus,
+)
+from cloudthrum.core.profile import (
+    ProfileConfig,
+    default_personal_profile,
+    validate_profile_preflight,
+)
+
+
+class _StubInspector:
+    def __init__(self, result: ProcessCheckResult) -> None:
+        self._result = result
+
+    def check_competing(self) -> ProcessCheckResult:
+        return self._result
+
+
+class ProfileAndPreflightTests(unittest.TestCase):
+    def test_default_personal_profile_paths_and_no_token_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            conf = home / ".config" / "onedrive-personal"
+            conf.mkdir(parents=True)
+            # Create a sentinel token file with mode 0o000; preflight must not read it.
+            token = conf / "refresh_token"
+            token.write_text("secret-token", encoding="utf-8")
+            os.chmod(token, 0o000)
+            try:
+                fake_bin = home / "onedrive"
+                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(fake_bin, 0o755)
+
+                profile = default_personal_profile(
+                    home=home,
+                    executable_resolver=lambda _name: str(fake_bin),
+                )
+                self.assertEqual(profile.name, "personal")
+                self.assertEqual(profile.config_dir, conf)
+                self.assertEqual(profile.sync_dir, home / "OneDrive-Personal")
+                self.assertEqual(
+                    profile.state_dir,
+                    home / ".local" / "state" / "onedrive-personal",
+                )
+
+                result = validate_profile_preflight(
+                    profile,
+                    _StubInspector(
+                        ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear")
+                    ),
+                )
+                self.assertTrue(result.ok)
+            finally:
+                os.chmod(token, 0o600)
+
+    def test_missing_backend_executable_blocks_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".config" / "onedrive-personal").mkdir(parents=True)
+            profile = default_personal_profile(
+                home=home,
+                executable_resolver=lambda _name: None,
+            )
+            result = validate_profile_preflight(
+                profile,
+                _StubInspector(ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear")),
+            )
+            self.assertFalse(result.ok)
+            self.assertIn("not found", result.reason)
+
+    def test_missing_config_dir_blocks_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fake_bin = home / "onedrive"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(fake_bin, stat.S_IRWXU)
+            profile = ProfileConfig(
+                name="personal",
+                display_name="Personal",
+                config_dir=home / "missing-conf",
+                sync_dir=home / "OneDrive-Personal",
+                state_dir=home / "state",
+                lock_file=home / "state" / "cloudthrum.lock",
+                log_file=home / "state" / "cloudthrum.log",
+                backend_executable=str(fake_bin),
+            )
+            result = validate_profile_preflight(
+                profile,
+                _StubInspector(ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear")),
+            )
+            self.assertFalse(result.ok)
+            self.assertIn("does not exist", result.reason)
+
+    def test_competing_process_blocks_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".config" / "onedrive-personal").mkdir(parents=True)
+            fake_bin = home / "onedrive"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(fake_bin, 0o755)
+            profile = default_personal_profile(
+                home=home,
+                executable_resolver=lambda _name: str(fake_bin),
+            )
+            result = validate_profile_preflight(
+                profile,
+                _StubInspector(
+                    ProcessCheckResult(
+                        ProcessCheckStatus.COMPETING_FOUND,
+                        "Another OneDrive process is already running (PIDs: 1234).",
+                        pids=(1234,),
+                    )
+                ),
+            )
+            self.assertFalse(result.ok)
+            self.assertIn("already running", result.reason)
+
+    def test_pgrep_inspector_handles_clear_competing_and_failure(self) -> None:
+        inspector = PgrepProcessInspector()
+
+        with patch("subprocess.run") as run_mock:
+            run_mock.return_value = subprocess.CompletedProcess(
+                args=["pgrep", "-x", "onedrive"], returncode=1, stdout="", stderr=""
+            )
+            self.assertEqual(inspector.check_competing().status, ProcessCheckStatus.CLEAR)
+
+        with patch("subprocess.run") as run_mock:
+            run_mock.return_value = subprocess.CompletedProcess(
+                args=["pgrep", "-x", "onedrive"],
+                returncode=0,
+                stdout="4321\n",
+                stderr="",
+            )
+            res = inspector.check_competing()
+            self.assertEqual(res.status, ProcessCheckStatus.COMPETING_FOUND)
+            self.assertEqual(res.pids, (4321,))
+
+        with patch("subprocess.run", side_effect=OSError("pgrep missing")):
+            res = inspector.check_competing()
+            self.assertEqual(res.status, ProcessCheckStatus.INSPECTION_FAILED)
+            self.assertFalse(res.is_clear)
+
+        with patch(
+            "subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["pgrep"], timeout=5.0),
+        ):
+            res = inspector.check_competing()
+            self.assertEqual(res.status, ProcessCheckStatus.INSPECTION_FAILED)
+            self.assertFalse(res.is_clear)
+
+
+if __name__ == "__main__":
+    unittest.main()

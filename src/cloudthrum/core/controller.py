@@ -1,0 +1,200 @@
+"""Application controller coordinating preflight, backend process, decoding, and logging."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Protocol
+
+from cloudthrum.core.decoding import IncrementalLineDecoder
+from cloudthrum.core.history import BoundedLineBuffer
+from cloudthrum.core.logging_utils import PrivateRotatingLogger
+from cloudthrum.core.process_check import ProcessInspector
+from cloudthrum.core.profile import ProfileConfig, validate_profile_preflight
+from cloudthrum.core.state import ExitKind, MonitorState, StateSnapshot, SyncStateMachine
+
+
+class BackendProcess(Protocol):
+    """Injectable subprocess interface implemented by QtBackendProcess or fakes."""
+
+    def start(self, executable: str, args: list[str]) -> None:
+        """Start the backend process with explicit argv and no shell."""
+
+    def terminate(self) -> None:
+        """Send an asynchronous graceful termination signal to the owned process."""
+
+    def is_running(self) -> bool:
+        """Return True if the owned process is currently starting or running."""
+
+    def pid(self) -> int | None:
+        """Return the OS process ID if running, otherwise None."""
+
+
+class MonitorController:
+    """Coordinates lifecycle, output decoding, state tracking, and bounded logging."""
+
+    def __init__(
+        self,
+        profile: ProfileConfig,
+        process_inspector: ProcessInspector,
+        backend: BackendProcess,
+        logger: PrivateRotatingLogger | None = None,
+        history: BoundedLineBuffer | None = None,
+        on_state_changed: Callable[[StateSnapshot], None] | None = None,
+        on_line_logged: Callable[[str], None] | None = None,
+    ) -> None:
+        self.profile = profile
+        self._inspector = process_inspector
+        self._backend = backend
+        self._logger = (
+            logger
+            if logger is not None
+            else PrivateRotatingLogger(
+                profile.log_file,
+                on_error=self._handle_log_error,
+            )
+        )
+        self._history = (
+            history if history is not None else BoundedLineBuffer(max_lines=1000)
+        )
+        self._state_machine = SyncStateMachine()
+        self._decoder = IncrementalLineDecoder()
+        self._on_state_changed = on_state_changed
+        self._on_line_logged = on_line_logged
+
+    def snapshot(self) -> StateSnapshot:
+        """Return the current monitor state snapshot."""
+        return self._state_machine.snapshot()
+
+    def history_lines(self) -> list[str]:
+        """Return bounded diagnostic lines."""
+        return self._history.lines()
+
+    def is_running(self) -> bool:
+        """Return True if the owned backend process is active."""
+        return self._backend.is_running()
+
+    def can_close_immediately(self) -> bool:
+        """Return True only when no owned backend process or shutdown is active."""
+        snap = self._state_machine.snapshot()
+        return not self._backend.is_running() and not snap.shutdown_pending
+
+    def preflight_and_start(self) -> bool:
+        """Validate profile prerequisites and start monitoring with explicit argv."""
+        if self._backend.is_running():
+            return False
+
+        snap = self._state_machine.snapshot()
+        if snap.state in (MonitorState.STARTING, MonitorState.STOPPING):
+            return False
+
+        preflight = validate_profile_preflight(self.profile, self._inspector)
+        if not preflight.ok:
+            self._state_machine.on_start_failed(preflight.reason)
+            self._emit_line(preflight.reason)
+            self._notify_state()
+            return False
+
+        self._decoder = IncrementalLineDecoder()
+        self._state_machine.on_start_requested()
+        self._notify_state()
+
+        executable = self.profile.backend_executable
+        assert executable is not None
+        args = [
+            f"--confdir={self.profile.config_dir}",
+            "--monitor",
+        ]
+        try:
+            self._backend.start(executable, args)
+        except Exception as exc:
+            reason = f"Failed to launch backend process: {exc}"
+            self._state_machine.on_start_failed(reason)
+            self._emit_line(reason)
+            self._notify_state()
+            return False
+
+        return True
+
+    def request_stop(self) -> None:
+        """Request asynchronous graceful termination of the owned backend process."""
+        snap = self._state_machine.snapshot()
+        if snap.state in (MonitorState.STOPPED, MonitorState.FAILED):
+            return
+
+        already_stopping = snap.shutdown_pending
+        self._state_machine.on_stop_requested()
+        if not already_stopping:
+            self._emit_line("Graceful shutdown requested.")
+        self._notify_state()
+
+        if self._backend.is_running():
+            self._backend.terminate()
+
+    def on_backend_started(self, pid: int | None) -> None:
+        """Handle backend startup notification."""
+        self._state_machine.on_process_started()
+        pid_text = str(pid) if pid is not None else "unknown"
+        self._emit_line(f"Monitor process started (PID {pid_text}).")
+        if self._state_machine.snapshot().shutdown_pending and self._backend.is_running():
+            self._backend.terminate()
+        self._notify_state()
+
+    def on_backend_output(self, chunk: bytes) -> None:
+        """Decode incremental UTF-8 output and update state conservatively."""
+        lines = self._decoder.feed(chunk)
+        self._process_decoded_lines(lines)
+
+    def on_backend_error(self, message: str) -> None:
+        """Handle backend process launch/runtime error notifications."""
+        self._emit_line(f"Process error: {message}")
+        if not self._backend.is_running():
+            snap = self._state_machine.snapshot()
+            if snap.state in (MonitorState.STARTING, MonitorState.STOPPING):
+                self._state_machine.on_start_failed(message)
+        self._notify_state()
+
+    def on_backend_finished(self, exit_code: int, crashed: bool) -> None:
+        """Flush buffered output, classify exit, and close activity log safely."""
+        tail_lines = self._decoder.flush()
+        self._process_decoded_lines(tail_lines)
+
+        self._state_machine.on_process_finished(exit_code=exit_code, crashed=crashed)
+        snap = self._state_machine.snapshot()
+        if snap.exit_kind == ExitKind.NORMAL:
+            self._emit_line(f"Monitor exited cleanly (code {exit_code}).")
+        elif snap.exit_kind == ExitKind.CRASH:
+            self._emit_line(f"Monitor crashed (code {exit_code}).")
+        else:
+            self._emit_line(f"Monitor exited unexpectedly (code {exit_code}).")
+
+        self._notify_state()
+
+    def close_logger(self) -> None:
+        """Flush and close the rotating logger without raising."""
+        self._logger.close()
+
+    def _process_decoded_lines(self, lines: list[str]) -> None:
+        if not lines:
+            return
+        prev_state = self._state_machine.snapshot().state
+        for line in lines:
+            self._emit_line(line)
+            self._state_machine.interpret_output_line(line)
+        if self._state_machine.snapshot().state != prev_state:
+            self._notify_state()
+
+    def _emit_line(self, line: str) -> None:
+        clean = line.rstrip("\r\n")
+        self._history.append(clean)
+        self._logger.write_line(clean)
+        if self._on_line_logged is not None:
+            self._on_line_logged(clean)
+
+    def _handle_log_error(self, message: str) -> None:
+        self._history.append(message)
+        if self._on_line_logged is not None:
+            self._on_line_logged(message)
+
+    def _notify_state(self) -> None:
+        if self._on_state_changed is not None:
+            self._on_state_changed(self._state_machine.snapshot())
