@@ -8,8 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
-from PyQt6.QtCore import QCoreApplication, Qt
-from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtCore import QCoreApplication
 from PyQt6.QtWidgets import QApplication
 
 from cloudthrum.core.controller import MonitorController
@@ -38,10 +37,6 @@ def _pump_until(app: QCoreApplication, predicate, timeout_s: float = 5.0) -> boo
 class QProcessIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        if QApplication.instance() is None:
-            QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
-                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-            )
         cls._app = QApplication.instance() or QApplication(sys.argv)
 
     def _build(self, home: Path, exe: Path) -> MonitorController:
