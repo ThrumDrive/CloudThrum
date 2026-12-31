@@ -23,11 +23,14 @@ _ALLOWED_CONFIG_KEYS = frozenset(
         "skip_symlinks",
         "monitor_interval",
         "rate_limit",
+        "threads",
+        "no_remote_delete",
+        "use_recycle_bin",
     }
 )
 
-_BOOL_KEYS = frozenset({"skip_dotfiles", "skip_symlinks"})
-_INT_KEYS = frozenset({"monitor_interval", "rate_limit"})
+_BOOL_KEYS = frozenset({"skip_dotfiles", "skip_symlinks", "use_recycle_bin"})
+_INT_KEYS = frozenset({"monitor_interval", "rate_limit", "threads"})
 
 # Narrow literal-folder rule: leading '/', safe path chars, no wildcards or '..'.
 _LITERAL_FOLDER_RULE_RE = re.compile(
@@ -159,6 +162,8 @@ def _parse_onedrive_config(text: str) -> tuple[dict[str, str] | None, str]:
 
         if key == "sync_root_files" and val.lower() != "false":
             return None, "OneDrive config 'sync_root_files' must be 'false' when specified."
+        if key == "no_remote_delete" and val.lower() != "false":
+            return None, "OneDrive config 'no_remote_delete' must be 'false' when specified."
         if key in _BOOL_KEYS and val.lower() not in ("true", "false"):
             return None, f"Invalid boolean value for '{key}' in OneDrive config."
         if key in _INT_KEYS and (not val.isdigit() or int(val) <= 0):
@@ -172,19 +177,28 @@ def _validate_literal_sync_list(
     rules: list[str],
     config_map: dict[str, str],
 ) -> PreflightResult:
-    """Enforce narrow literal-folder selection and explicit root-file exclusion."""
+    """Enforce narrow literal-folder selection under OneDrive 2.5.12 semantics.
+
+    In abraunegg/onedrive 2.5.12, `sync_list` is an allow-list and
+    `sync_root_files` defaults to "false" (excluding loose root files unless
+    `sync_root_files = "true"` is explicitly configured).
+    """
     if not rules:
         return PreflightResult(
             ok=False,
             reason="OneDrive sync_list must contain at least one explicit selective rule.",
         )
 
+    if config_map.get("sync_root_files", "false").lower() != "false":
+        return PreflightResult(
+            ok=False,
+            reason="Selective profile must keep 'sync_root_files' false/default.",
+        )
+
     positive_rules: list[str] = []
-    has_root_exclusion = config_map.get("sync_root_files", "").lower() == "false"
 
     for rule in rules:
         if rule in _ROOT_EXCLUSION_PATTERNS:
-            has_root_exclusion = True
             continue
         if rule.startswith("!"):
             return PreflightResult(
@@ -210,15 +224,6 @@ def _validate_literal_sync_list(
         return PreflightResult(
             ok=False,
             reason="OneDrive sync_list must contain at least one literal folder inclusion rule.",
-        )
-
-    if not has_root_exclusion:
-        return PreflightResult(
-            ok=False,
-            reason=(
-                "Selective profile must explicitly exclude sync root files "
-                "(e.g. 'sync_root_files = \"false\"' in config or '!*' / '!/*' / '!/' in sync_list)."
-            ),
         )
 
     return PreflightResult(ok=True, reason="Selective profile configuration verified.")

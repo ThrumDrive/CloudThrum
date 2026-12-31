@@ -16,11 +16,18 @@ def build_application(
     auto_start: bool = True,
 ):
     """Construct QApplication, acquire InstanceLock, and build CloudThrumWindow."""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QGuiApplication
     from PyQt6.QtWidgets import QApplication, QMessageBox
 
     from cloudthrum.qt.main_window import CloudThrumWindow
     from cloudthrum.qt.process_adapter import QtBackendProcess
     from cloudthrum.qt.theme import WARM_NEUTRAL_STYLESHEET
+
+    if QApplication.instance() is None:
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
 
     qt_args = argv if argv is not None else sys.argv
     app = QApplication(qt_args)

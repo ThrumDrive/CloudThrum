@@ -206,13 +206,20 @@ class ProfileAndPreflightTests(unittest.TestCase):
             (conf / "sync_list").write_text("# comment only\n", encoding="utf-8")
             self.assertFalse(validate_profile_preflight(profile, clear).ok)
 
-            # Missing root-file exclusion
+            # Literal-only sync_list with default sync_root_files (omitted = false in 2.5.12) passes.
             (conf / "sync_list").write_text("/Googlebook-Sync-Test/\n", encoding="utf-8")
+            self.assertTrue(validate_profile_preflight(profile, clear).ok)
+
+            # Explicit sync_root_files = "true" must fail closed.
+            (conf / "config").write_text(
+                f'sync_dir = "{sync_dir}"\nsync_root_files = "true"\n',
+                encoding="utf-8",
+            )
             res = validate_profile_preflight(profile, clear)
             self.assertFalse(res.ok)
-            self.assertIn("exclude sync root files", res.reason)
+            self.assertIn("sync_root_files", res.reason)
 
-            # Accepted when sync_root_files = "false" is set in config
+            # Accepted when sync_root_files = "false" is explicitly set in config.
             (conf / "config").write_text(
                 f'sync_dir = "{sync_dir}"\nsync_root_files = "false"\n',
                 encoding="utf-8",
@@ -290,6 +297,34 @@ class ProfileAndPreflightTests(unittest.TestCase):
             res = validate_profile_preflight(profile, clear)
             self.assertFalse(res.ok)
             self.assertIn("regular file", res.reason)
+
+    def test_qualified_personal_onedrive_profile_accepted_without_edits(self) -> None:
+        clear = _StubInspector(ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear"))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fake_bin = _make_fake_onedrive(home)
+            conf = home / ".config" / "onedrive-personal"
+            sync_dir = home / "OneDrive-Personal"
+            conf.mkdir(parents=True)
+            config_bytes = (
+                f'sync_dir = "{sync_dir}"\n'
+                'threads = "3"\n'
+                'no_remote_delete = "false"\n'
+                'skip_symlinks = "true"\n'
+                'monitor_interval = "300"\n'
+                'use_recycle_bin = "true"\n'
+            ).encode("utf-8")
+            sync_list_bytes = b"/Googlebook-Sync-Test/\n"
+            (conf / "config").write_bytes(config_bytes)
+            (conf / "sync_list").write_bytes(sync_list_bytes)
+
+            profile = default_personal_profile(
+                home=home, executable_resolver=lambda _n: str(fake_bin)
+            )
+            res = validate_profile_preflight(profile, clear)
+            self.assertTrue(res.ok, res.reason)
+            self.assertEqual((conf / "config").read_bytes(), config_bytes)
+            self.assertEqual((conf / "sync_list").read_bytes(), sync_list_bytes)
 
 
 if __name__ == "__main__":

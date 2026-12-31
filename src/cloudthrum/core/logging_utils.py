@@ -1,4 +1,4 @@
-"""Bounded private rotating file logger and credential-value sanitization."""
+"""Bounded private rotating file logger with complementary lstat+fstat checks."""
 
 from __future__ import annotations
 
@@ -6,9 +6,14 @@ import logging
 import logging.handlers
 import os
 import re
-import stat
 from collections.abc import Callable
 from pathlib import Path
+
+from cloudthrum.core._fs_safety import (
+    open_private_regular_file,
+    validate_open_descriptor_matches_path,
+    validate_private_directory,
+)
 
 _SUPPRESS_LINE_RE = re.compile(
     r"(?:-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
@@ -51,7 +56,7 @@ def sanitize_log_line(line: str, max_chars: int = 8192) -> str:
 
 
 class _PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
-    """RotatingFileHandler enforcing private files, no symlinks/hardlinks, and fd chmod."""
+    """RotatingFileHandler enforcing complementary lstat+fstat checks before every write."""
 
     def __init__(self, *args, **kwargs) -> None:
         self.last_emit_error: Exception | None = None
@@ -59,32 +64,23 @@ class _PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
 
     def _open(self):  # type: ignore[override]
         target = Path(self.baseFilename)
-        try:
-            lst = os.lstat(target)
-            if stat.S_ISLNK(lst.st_mode):
-                raise OSError(f"Refusing symlink log file: {target}")
-            if not stat.S_ISREG(lst.st_mode):
-                raise OSError(f"Log file is not a regular file: {target}")
-        except FileNotFoundError:
-            pass
-
-        flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(self.baseFilename, flags, 0o600)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise OSError(f"Log file is not a regular file: {target}")
-            if st.st_nlink > 1:
-                raise OSError(f"Refusing hardlinked log file: {target}")
-            if hasattr(os, "getuid") and st.st_uid != os.getuid():
-                raise OSError(f"Unsafe ownership on log file: {target}")
-            os.fchmod(fd, 0o600)
-        except Exception:
-            os.close(fd)
-            raise
+        fd = open_private_regular_file(
+            target, os.O_WRONLY | os.O_APPEND, "log file"
+        )
         return os.fdopen(fd, self.mode, encoding=self.encoding)
+
+    def emit(self, record: logging.LogRecord) -> None:  # type: ignore[override]
+        try:
+            if self.stream is not None:
+                validate_open_descriptor_matches_path(
+                    self.stream.fileno(),
+                    Path(self.baseFilename),
+                    "log file",
+                )
+        except Exception as exc:
+            self.last_emit_error = exc
+            return
+        super().emit(record)
 
     def handleError(self, record: logging.LogRecord) -> None:  # type: ignore[override]
         _, exc, _ = os.sys.exc_info()
@@ -112,26 +108,11 @@ class PrivateRotatingLogger:
         self._logger.propagate = False
         self._error_reported = False
 
-    def _validate_parent_dir(self) -> None:
-        parent = self.log_file.parent
-        for candidate in reversed([parent, *parent.parents]):
-            if candidate.is_symlink():
-                raise OSError(f"Refusing symlink in log directory path: {candidate}")
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if parent.is_symlink():
-            raise OSError(f"Log directory must not be a symlink: {parent}")
-        st = os.lstat(parent)
-        if not stat.S_ISDIR(st.st_mode):
-            raise OSError(f"Log parent is not a directory: {parent}")
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise OSError(f"Unsafe ownership on log directory: {parent}")
-        os.chmod(parent, 0o700)
-
     def _ensure_handler(self) -> _PrivateRotatingFileHandler | None:
         if self._handler is not None:
             return self._handler
         try:
-            self._validate_parent_dir()
+            validate_private_directory(self.log_file.parent)
             handler = _PrivateRotatingFileHandler(
                 self.log_file,
                 maxBytes=self.max_bytes,

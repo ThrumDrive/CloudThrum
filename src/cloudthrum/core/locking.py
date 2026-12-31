@@ -1,45 +1,29 @@
-"""Private per-user advisory instance locking with symlink, hardlink, and UID checks."""
+"""Private per-user advisory instance locking with complementary lstat+fstat checks."""
 
 from __future__ import annotations
 
 import errno
 import fcntl
 import os
-import stat
 from pathlib import Path
+
+from cloudthrum.core._fs_safety import (
+    UnsafePathError,
+    open_private_regular_file,
+    validate_private_directory,
+)
 
 
 class LockAcquisitionError(RuntimeError):
     """Raised when the advisory instance lock cannot be acquired safely."""
 
 
-def _ensure_private_directory(directory: Path) -> None:
-    """Create or validate a private 0o700 directory owned by the current user."""
-    for candidate in reversed([directory, *directory.parents]):
-        if candidate.is_symlink():
-            raise LockAcquisitionError(
-                f"Refusing symlink in lock directory path: {candidate}"
-            )
-
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if directory.is_symlink():
-        raise LockAcquisitionError(f"Lock directory must not be a symlink: {directory}")
-
-    st = os.lstat(directory)
-    if not stat.S_ISDIR(st.st_mode):
-        raise LockAcquisitionError(f"Lock path parent is not a directory: {directory}")
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-        raise LockAcquisitionError(
-            f"Lock directory has unsafe ownership (uid {st.st_uid}): {directory}"
-        )
-    os.chmod(directory, 0o700)
-
-
 class InstanceLock:
     """Per-user advisory flock held for the application's lifetime.
 
     Note: External clients that do not honor this advisory lock can still
-    race; this mechanism does not claim universal exclusion.
+    race, and same-UID concurrent mutations between checks cannot be prevented
+    atomically in user space.
     """
 
     def __init__(self, lock_file: Path) -> None:
@@ -57,55 +41,20 @@ class InstanceLock:
             return True
 
         try:
-            _ensure_private_directory(self.lock_file.parent)
-        except OSError as exc:
+            validate_private_directory(self.lock_file.parent)
+        except (OSError, UnsafePathError) as exc:
             raise LockAcquisitionError(
                 f"Unable to prepare lock directory {self.lock_file.parent}: {exc}"
             ) from exc
 
-        try:
-            lst = os.lstat(self.lock_file)
-            if stat.S_ISLNK(lst.st_mode):
-                raise LockAcquisitionError(f"Refusing symlink lock file: {self.lock_file}")
-            if not stat.S_ISREG(lst.st_mode):
-                raise LockAcquisitionError(
-                    f"Lock file is not a regular file: {self.lock_file}"
-                )
-        except FileNotFoundError:
-            pass
-        except LockAcquisitionError:
-            raise
-        except OSError as exc:
-            raise LockAcquisitionError(
-                f"Unable to stat lock file {self.lock_file}: {exc}"
-            ) from exc
-
-        flags = os.O_CREAT | os.O_RDWR
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-
         fd: int | None = None
         try:
-            fd = os.open(self.lock_file, flags, 0o600)
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise LockAcquisitionError(
-                    f"Lock file is not a regular file: {self.lock_file}"
-                )
-            if st.st_nlink > 1:
-                raise LockAcquisitionError(
-                    f"Refusing hardlinked lock file: {self.lock_file}"
-                )
-            if hasattr(os, "getuid") and st.st_uid != os.getuid():
-                raise LockAcquisitionError(
-                    f"Lock file has unsafe ownership (uid {st.st_uid}): {self.lock_file}"
-                )
-            os.fchmod(fd, 0o600)
+            fd = open_private_regular_file(
+                self.lock_file, os.O_RDWR, "lock file"
+            )
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except LockAcquisitionError:
-            if fd is not None:
-                self._safe_close(fd)
-            raise
+        except UnsafePathError as exc:
+            raise LockAcquisitionError(str(exc)) from exc
         except OSError as exc:
             if fd is not None:
                 self._safe_close(fd)

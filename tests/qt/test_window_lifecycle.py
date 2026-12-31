@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QApplication
 
 from cloudthrum.core.controller import MonitorController
@@ -64,6 +66,10 @@ def _prepare_selective_home(home: Path, exe: Path):
 class WindowLifecycleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        if QApplication.instance() is None:
+            QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+            )
         cls._app = QApplication.instance() or QApplication(sys.argv)
 
     def test_warm_neutral_stylesheet_has_no_blue_accents(self) -> None:

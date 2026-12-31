@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cloudthrum.core.locking import InstanceLock, LockAcquisitionError
 
@@ -88,6 +89,62 @@ class InstanceLockTests(unittest.TestCase):
             os.link(target, hardlink_lock)
             with self.assertRaises(LockAcquisitionError):
                 InstanceLock(hardlink_lock).acquire()
+
+    def test_injected_lstat_nlink_discrepancy_and_post_open_replacement_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lock_path = base / "state" / "cloudthrum.lock"
+            lock_path.parent.mkdir(mode=0o700)
+            lock_path.write_bytes(b"keep-bytes")
+            os.chmod(lock_path, 0o640)
+            real_lstat = os.lstat(lock_path)
+
+            # Reproduce Apps Lab discrepancy: lstat reports nlink=2 while fstat reports nlink=1.
+            fake_lstat = os.stat_result(
+                (
+                    real_lstat.st_mode,
+                    real_lstat.st_ino,
+                    real_lstat.st_dev,
+                    2,
+                    real_lstat.st_uid,
+                    real_lstat.st_gid,
+                    real_lstat.st_size,
+                    real_lstat.st_atime,
+                    real_lstat.st_mtime,
+                    real_lstat.st_ctime,
+                )
+            )
+            with patch("cloudthrum.core._fs_safety.os.lstat", return_value=fake_lstat):
+                with self.assertRaises(LockAcquisitionError):
+                    InstanceLock(lock_path).acquire()
+
+            self.assertEqual(lock_path.read_bytes(), b"keep-bytes")
+            self.assertEqual(stat.S_IMODE(os.stat(lock_path).st_mode), 0o640)
+
+            # Simulate post-open pathname replacement (different inode on post-open lstat).
+            replaced_lstat = os.stat_result(
+                (
+                    real_lstat.st_mode,
+                    real_lstat.st_ino + 999,
+                    real_lstat.st_dev,
+                    1,
+                    real_lstat.st_uid,
+                    real_lstat.st_gid,
+                    real_lstat.st_size,
+                    real_lstat.st_atime,
+                    real_lstat.st_mtime,
+                    real_lstat.st_ctime,
+                )
+            )
+            with patch(
+                "cloudthrum.core._fs_safety.os.lstat",
+                side_effect=[real_lstat, replaced_lstat],
+            ):
+                with self.assertRaises(LockAcquisitionError):
+                    InstanceLock(lock_path).acquire()
+
+            self.assertEqual(lock_path.read_bytes(), b"keep-bytes")
+            self.assertEqual(stat.S_IMODE(os.stat(lock_path).st_mode), 0o640)
 
 
 if __name__ == "__main__":

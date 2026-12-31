@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -93,6 +94,51 @@ class PrivateRotatingLoggerTests(unittest.TestCase):
             logger2 = PrivateRotatingLogger(hardlinked)
             self.assertFalse(logger2.write_line("should fail"))
             self.assertIn("hardlinked", (logger2.last_error or "").lower())
+            logger2.close()
+
+    def test_open_descriptor_replacement_and_lstat_fstat_discrepancy_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            log_file = base / "state" / "cloudthrum.log"
+            log_file.parent.mkdir(mode=0o700)
+            log_file.write_bytes(b"original-bytes")
+            os.chmod(log_file, 0o640)
+            real_lstat = os.lstat(log_file)
+
+            fake_lstat = os.stat_result(
+                (
+                    real_lstat.st_mode,
+                    real_lstat.st_ino,
+                    real_lstat.st_dev,
+                    2,
+                    real_lstat.st_uid,
+                    real_lstat.st_gid,
+                    real_lstat.st_size,
+                    real_lstat.st_atime,
+                    real_lstat.st_mtime,
+                    real_lstat.st_ctime,
+                )
+            )
+            with patch("cloudthrum.core._fs_safety.os.lstat", return_value=fake_lstat):
+                logger = PrivateRotatingLogger(log_file)
+                self.assertFalse(logger.write_line("blocked"))
+                self.assertIsNotNone(logger.last_error)
+                logger.close()
+
+            self.assertEqual(log_file.read_bytes(), b"original-bytes")
+            self.assertEqual(stat.S_IMODE(os.stat(log_file).st_mode), 0o640)
+
+            # Open validly, then replace pathname under open descriptor before next write.
+            live_log = base / "state2" / "cloudthrum.log"
+            logger2 = PrivateRotatingLogger(live_log)
+            self.assertTrue(logger2.write_line("first line"))
+            replacement = base / "state2" / "replacement.log"
+            replacement.write_text("untouched\n", encoding="utf-8")
+            os.replace(replacement, live_log)
+
+            self.assertFalse(logger2.write_line("should be blocked"))
+            self.assertIsNotNone(logger2.last_error)
+            self.assertEqual(live_log.read_text(encoding="utf-8"), "untouched\n")
             logger2.close()
 
 
