@@ -1,7 +1,8 @@
-"""Synchronization state machine and conservative output interpretation."""
+"""Synchronization state machine with anchored OneDrive 2.5.12 output semantics."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -15,6 +16,7 @@ class MonitorState(Enum):
     BACKEND_RUNNING = "backend_running"
     MONITORING_INITIALIZED = "monitoring_initialized"
     INITIAL_RECONCILIATION = "initial_reconciliation"
+    RECONCILING = "reconciling"
     SYNCED = "synced"
     DEGRADED = "degraded"
     STOPPING = "stopping"
@@ -29,6 +31,7 @@ class MonitorState(Enum):
             MonitorState.BACKEND_RUNNING: "Backend process running",
             MonitorState.MONITORING_INITIALIZED: "Monitoring initialized",
             MonitorState.INITIAL_RECONCILIATION: "Initial synchronization in progress...",
+            MonitorState.RECONCILING: "Synchronizing changes...",
             MonitorState.SYNCED: "Synchronized (monitoring active)",
             MonitorState.DEGRADED: "Degraded or unknown synchronization status",
             MonitorState.STOPPING: "Stopping synchronization...",
@@ -46,7 +49,7 @@ class ExitKind(Enum):
     UNEXPECTED = "unexpected"
 
 
-@dataclass
+@dataclass(frozen=True)
 class StateSnapshot:
     """Immutable view of the current monitor state."""
 
@@ -58,46 +61,36 @@ class StateSnapshot:
     shutdown_pending: bool
 
 
-_ERROR_MARKERS = (
-    "error:",
-    "fatal",
-    "exception",
-    "authentication failed",
-    "authorization failed",
-    "http 401",
-    "http 403",
-    "giving up",
-    "sync failed",
-    "synchronization failed",
-    "cannot connect",
+_MONITOR_INIT_RE = re.compile(
+    r"^(?:Initializing the OneDrive API(?:\s*\.\.\.)?|"
+    r"Initializing monitor(?:\s*\.\.\.)?|"
+    r"Monitor initialized|"
+    r"Starting onedrive monitor(?:\s*\.\.\.)?|"
+    r"Listening for changes(?:\s*\.\.\.)?)$"
 )
 
-_SYNCED_MARKERS = (
-    "sync with onedrive is complete",
-    "synchronization complete",
-    "initial sync complete",
+_RECONCILIATION_RE = re.compile(
+    r"^(?:Syncing changes from OneDrive(?:\s*\.\.\.)?|"
+    r"Starting a sync with OneDrive(?:\s*\.\.\.)?|"
+    r"Processing \d+ .*|"
+    r"Downloading (?:file|new file|modified file).*|"
+    r"Uploading (?:file|new file|modified file).*|"
+    r"Applying changes of .*)$"
 )
 
-_RECONCILIATION_MARKERS = (
-    "syncing changes from onedrive",
-    "starting a sync with onedrive",
-    "processing ",
-    "downloading ",
-    "uploading ",
-    "applying changes",
+_SYNCED_RE = re.compile(
+    r"^(?:Sync with OneDrive is complete|Synchronization complete|Initial sync complete)$"
 )
 
-_MONITOR_INIT_MARKERS = (
-    "initializing the onedrive api",
-    "initializing monitor",
-    "monitor initialized",
-    "starting onedrive monitor",
-    "listening for changes",
+_ERROR_RE = re.compile(
+    r"^(?:ERROR:|FATAL:|Exception:|Authentication failed|Authorization failed|"
+    r"HTTP 401|HTTP 403|Giving up|Sync failed|Synchronization failed|"
+    r"Cannot connect|Failed to .*)"
 )
 
 
 class SyncStateMachine:
-    """Tracks backend lifecycle and conservative output-driven sync states."""
+    """Tracks backend lifecycle and conservative anchored output-driven sync states."""
 
     def __init__(self) -> None:
         self._state = MonitorState.STOPPED
@@ -106,9 +99,10 @@ class SyncStateMachine:
         self._last_successful_sync_at: datetime | None = None
         self._last_error = ""
         self._shutdown_pending = False
+        self._initial_sync_completed = False
 
     def snapshot(self) -> StateSnapshot:
-        """Return a snapshot of the current state."""
+        """Return an immutable snapshot of the current state."""
         return StateSnapshot(
             state=self._state,
             exit_kind=self._exit_kind,
@@ -125,6 +119,7 @@ class SyncStateMachine:
         self._last_exit_code = None
         self._last_error = ""
         self._shutdown_pending = False
+        self._initial_sync_completed = False
 
     def on_start_failed(self, reason: str) -> None:
         """Transition to FAILED when preflight or process launch fails."""
@@ -171,7 +166,6 @@ class SyncStateMachine:
             self._last_error = f"Backend exited during shutdown with code {exit_code}."
             return
 
-        # Unexpected exit without user stop request (even if exit_code == 0).
         self._exit_kind = ExitKind.UNEXPECTED
         self._state = MonitorState.FAILED
         self._last_error = f"Backend exited unexpectedly with code {exit_code}."
@@ -180,11 +174,15 @@ class SyncStateMachine:
         self,
         line: str,
         now: datetime | None = None,
+        truncated: bool = False,
     ) -> MonitorState:
-        """Update state conservatively from a single decoded output line.
+        """Update state conservatively from an anchored OneDrive 2.5.12 line.
 
-        Unknown output never establishes SYNCED.
+        Truncated, unknown, or negative output never establishes SYNCED.
         """
+        if truncated:
+            return self._state
+
         if self._state in (
             MonitorState.STOPPED,
             MonitorState.STOPPING,
@@ -192,28 +190,32 @@ class SyncStateMachine:
         ):
             return self._state
 
-        lowered = line.strip().lower()
-        if not lowered:
+        stripped = line.strip()
+        if not stripped:
             return self._state
 
-        # Check error markers before any success markers.
-        if any(marker in lowered for marker in _ERROR_MARKERS):
+        if _ERROR_RE.match(stripped):
             self._state = MonitorState.DEGRADED
-            self._last_error = line.strip()
+            self._last_error = stripped
             return self._state
 
-        if any(marker in lowered for marker in _SYNCED_MARKERS):
+        if _SYNCED_RE.match(stripped):
             timestamp = now if now is not None else datetime.now(timezone.utc)
             self._last_successful_sync_at = timestamp
+            self._last_error = ""
+            self._initial_sync_completed = True
             self._state = MonitorState.SYNCED
             return self._state
 
-        if any(marker in lowered for marker in _RECONCILIATION_MARKERS):
-            if self._state != MonitorState.SYNCED:
-                self._state = MonitorState.INITIAL_RECONCILIATION
+        if _RECONCILIATION_RE.match(stripped):
+            self._state = (
+                MonitorState.RECONCILING
+                if self._initial_sync_completed
+                else MonitorState.INITIAL_RECONCILIATION
+            )
             return self._state
 
-        if any(marker in lowered for marker in _MONITOR_INIT_MARKERS):
+        if _MONITOR_INIT_RE.match(stripped):
             if self._state in (
                 MonitorState.STARTING,
                 MonitorState.BACKEND_RUNNING,

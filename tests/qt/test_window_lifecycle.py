@@ -1,9 +1,10 @@
-"""Qt window lifecycle, duplicate lock, and warm-neutral UI tests."""
+"""Qt window lifecycle, async preflight cancellation, and warm-neutral UI tests."""
 
 from __future__ import annotations
 
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -27,6 +28,17 @@ class _ClearInspector:
         return ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear")
 
 
+class _SlowInspector:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def check_competing(self) -> ProcessCheckResult:
+        self.entered.set()
+        self.release.wait(timeout=3.0)
+        return ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear")
+
+
 def _pump_until(app: QApplication, predicate, timeout_s: float = 5.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -35,6 +47,18 @@ def _pump_until(app: QApplication, predicate, timeout_s: float = 5.0) -> bool:
             return True
         time.sleep(0.02)
     return predicate()
+
+
+def _prepare_selective_home(home: Path, exe: Path):
+    conf = home / ".config" / "onedrive-personal"
+    conf.mkdir(parents=True, exist_ok=True)
+    sync_dir = home / "OneDrive-Personal"
+    (conf / "config").write_text(f'sync_dir = "{sync_dir}"\n', encoding="utf-8")
+    (conf / "sync_list").write_text("/Documents/*\n!*\n", encoding="utf-8")
+    return default_personal_profile(
+        home=home,
+        executable_resolver=lambda _n: str(exe),
+    )
 
 
 class WindowLifecycleTests(unittest.TestCase):
@@ -50,12 +74,8 @@ class WindowLifecycleTests(unittest.TestCase):
     def test_autostart_delayed_shutdown_and_repeated_close(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            (home / ".config" / "onedrive-personal").mkdir(parents=True)
             exe = write_fake_onedrive(home, mode="delayed_shutdown")
-            profile = default_personal_profile(
-                home=home,
-                executable_resolver=lambda _n: str(exe),
-            )
+            profile = _prepare_selective_home(home, exe)
             lock = InstanceLock(profile.lock_file)
             self.assertTrue(lock.acquire())
 
@@ -89,13 +109,12 @@ class WindowLifecycleTests(unittest.TestCase):
                 )
             )
 
-            # Confirm close: window must remain alive while delayed shutdown is pending.
             with patch.object(window, "confirm_stop_on_close", return_value=True):
                 window.close()
                 self.assertTrue(window.isVisible())
                 self.assertTrue(ctrl.snapshot().shutdown_pending)
+                self.assertTrue(lock.is_acquired)
 
-                # Repeated close during pending shutdown must be ignored safely.
                 window.close()
                 self.assertTrue(window.isVisible())
 
@@ -106,6 +125,74 @@ class WindowLifecycleTests(unittest.TestCase):
                 )
             )
             self.assertEqual(ctrl.snapshot().state, MonitorState.STOPPED)
+            self.assertFalse(lock.is_acquired)
+
+    def test_immediate_close_cancels_pending_autostart_and_guards_callbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            exe = write_fake_onedrive(home, mode="normal")
+            profile = _prepare_selective_home(home, exe)
+            lock = InstanceLock(profile.lock_file)
+            self.assertTrue(lock.acquire())
+
+            backend = QtBackendProcess()
+            ctrl = MonitorController(
+                profile=profile,
+                process_inspector=_ClearInspector(),
+                backend=backend,
+            )
+            window = CloudThrumWindow(ctrl, instance_lock=lock, auto_start=True)
+            window.show()
+            # Close immediately before QTimer(0) autostart fires.
+            window.close()
+            self._app.processEvents()
+
+            self.assertFalse(window.isVisible())
+            self.assertFalse(ctrl.is_running())
+            self.assertFalse(lock.is_acquired)
+
+            # Guarded callbacks after close must not raise.
+            window.append_output_line("late line")
+            window.apply_state(ctrl.snapshot())
+
+    def test_startup_cancellation_during_async_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            exe = write_fake_onedrive(home, mode="normal")
+            profile = _prepare_selective_home(home, exe)
+            lock = InstanceLock(profile.lock_file)
+            self.assertTrue(lock.acquire())
+
+            slow_inspector = _SlowInspector()
+            backend = QtBackendProcess()
+            win_holder: list[CloudThrumWindow] = []
+            ctrl = MonitorController(
+                profile=profile,
+                process_inspector=slow_inspector,
+                backend=backend,
+                on_state_changed=lambda s: (
+                    win_holder[0].apply_state(s) if win_holder else None
+                ),
+            )
+            window = CloudThrumWindow(ctrl, instance_lock=lock, auto_start=True)
+            win_holder.append(window)
+            window.show()
+
+            self.assertTrue(
+                _pump_until(self._app, lambda: slow_inspector.entered.is_set())
+            )
+            window.stop_monitoring()
+            slow_inspector.release.set()
+
+            self.assertTrue(
+                _pump_until(
+                    self._app,
+                    lambda: not ctrl.is_preflight_pending(),
+                )
+            )
+            self.assertFalse(ctrl.is_running())
+            self.assertEqual(ctrl.snapshot().state, MonitorState.STOPPED)
+            window.close()
             self.assertFalse(lock.is_acquired)
 
 

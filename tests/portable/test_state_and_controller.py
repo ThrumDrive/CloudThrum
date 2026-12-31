@@ -12,8 +12,8 @@ from pathlib import Path
 from cloudthrum.core.controller import MonitorController
 from cloudthrum.core.history import BoundedLineBuffer
 from cloudthrum.core.process_check import ProcessCheckResult, ProcessCheckStatus
-from cloudthrum.core.profile import default_personal_profile
-from cloudthrum.core.state import ExitKind, MonitorState
+from cloudthrum.core.profile import PreflightResult, default_personal_profile
+from cloudthrum.core.state import ExitKind, MonitorState, StateSnapshot
 
 
 class _StubInspector:
@@ -60,9 +60,14 @@ class StateAndControllerTests(unittest.TestCase):
         backend: _FakeBackend | None = None,
         inspector: _StubInspector | None = None,
         max_history: int = 1000,
+        on_state_changed=None,
     ) -> tuple[MonitorController, _FakeBackend]:
         conf = tmp_dir / ".config" / "onedrive-personal"
         conf.mkdir(parents=True, exist_ok=True)
+        sync_dir = tmp_dir / "OneDrive-Personal"
+        (conf / "config").write_text(f'sync_dir = "{sync_dir}"\n', encoding="utf-8")
+        (conf / "sync_list").write_text("/Documents/*\n!*\n", encoding="utf-8")
+
         exe = tmp_dir / "onedrive"
         exe.write_text("#!/bin/sh\n", encoding="utf-8")
         os.chmod(exe, 0o755)
@@ -80,6 +85,7 @@ class StateAndControllerTests(unittest.TestCase):
             process_inspector=insp,
             backend=fake,
             history=BoundedLineBuffer(max_lines=max_history),
+            on_state_changed=on_state_changed,
         )
         return ctrl, fake
 
@@ -104,12 +110,14 @@ class StateAndControllerTests(unittest.TestCase):
             ctrl.on_backend_started(9876)
             self.assertEqual(ctrl.snapshot().state, MonitorState.BACKEND_RUNNING)
 
-            # Unknown output must NOT establish SYNCED.
+            # Unknown or unanchored output must NOT establish SYNCED.
             ctrl.on_backend_output(b"Some completely unrecognized line\n")
+            ctrl.on_backend_output(b"User note: Sync with OneDrive is complete\n")
+            ctrl.on_backend_output(b"Sync with OneDrive is complete (not really)\n")
             self.assertEqual(ctrl.snapshot().state, MonitorState.BACKEND_RUNNING)
             self.assertIsNone(ctrl.snapshot().last_successful_sync_at)
 
-            # Misleading error line mentioning sync complete must NOT establish SYNCED.
+            # Error line must transition to DEGRADED and never establish SYNCED.
             ctrl.on_backend_output(b"ERROR: Sync with OneDrive is complete (not really)\n")
             self.assertEqual(ctrl.snapshot().state, MonitorState.DEGRADED)
             self.assertIsNone(ctrl.snapshot().last_successful_sync_at)
@@ -120,10 +128,11 @@ class StateAndControllerTests(unittest.TestCase):
 
             ctrl.on_backend_output(b"Sync with OneDrive is complete\n")
             self.assertEqual(ctrl.snapshot().state, MonitorState.SYNCED)
+            self.assertEqual(ctrl.snapshot().last_error, "")
             self.assertIsNotNone(ctrl.snapshot().last_successful_sync_at)
 
             ctrl.request_stop()
-            ctrl.request_stop()  # Repeated stop is idempotent.
+            ctrl.request_stop()
             self.assertEqual(ctrl.snapshot().state, MonitorState.STOPPING)
             self.assertTrue(ctrl.snapshot().shutdown_pending)
             self.assertFalse(ctrl.can_close_immediately())
@@ -141,13 +150,11 @@ class StateAndControllerTests(unittest.TestCase):
             self.assertTrue(ctrl.preflight_and_start())
             ctrl.on_backend_started(111)
 
-            # Unexpected exit even with exit_code=0.
             fake.mark_exited()
             ctrl.on_backend_finished(exit_code=0, crashed=False)
             self.assertEqual(ctrl.snapshot().state, MonitorState.FAILED)
             self.assertEqual(ctrl.snapshot().exit_kind, ExitKind.UNEXPECTED)
 
-            # Crash exit.
             self.assertTrue(ctrl.preflight_and_start())
             ctrl.on_backend_started(222)
             fake.mark_exited()
@@ -194,6 +201,63 @@ class StateAndControllerTests(unittest.TestCase):
             lines = ctrl.history_lines()
             self.assertEqual(len(lines), 5)
             self.assertIn("trailing-no-newline", lines)
+            ctrl.close_logger()
+
+    def test_subsequent_reconciliation_timestamp_updates_and_truncated_ineligible(self) -> None:
+        snapshots: list[StateSnapshot] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, fake = self._make_controller(
+                Path(tmp), on_state_changed=snapshots.append
+            )
+            self.assertTrue(ctrl.preflight_and_start())
+            ctrl.on_backend_started(555)
+            ctrl.on_backend_output(b"Sync with OneDrive is complete\n")
+            first_ts = ctrl.snapshot().last_successful_sync_at
+            self.assertIsNotNone(first_ts)
+
+            # Subsequent activity transitions to RECONCILING, then SYNCED with updated timestamp.
+            ctrl.on_backend_output(b"Syncing changes from OneDrive...\n")
+            self.assertEqual(ctrl.snapshot().state, MonitorState.RECONCILING)
+
+            ctrl.on_backend_output(b"ERROR: HTTP 403 temporary error\n")
+            self.assertEqual(ctrl.snapshot().state, MonitorState.DEGRADED)
+            self.assertIn("403", ctrl.snapshot().last_error)
+
+            # Second ERROR line with different text must still notify observers.
+            prev_count = len(snapshots)
+            ctrl.on_backend_output(b"ERROR: Cannot connect to host\n")
+            self.assertGreater(len(snapshots), prev_count)
+
+            # Truncated success line must NOT clear DEGRADED or establish SYNCED.
+            ctrl._state_machine.interpret_output_line(
+                "Sync with OneDrive is complete",
+                now=datetime.now(timezone.utc),
+                truncated=True,
+            )
+            self.assertEqual(ctrl.snapshot().state, MonitorState.DEGRADED)
+
+            ctrl.on_backend_output(b"Sync with OneDrive is complete\n")
+            self.assertEqual(ctrl.snapshot().state, MonitorState.SYNCED)
+            self.assertEqual(ctrl.snapshot().last_error, "")
+            self.assertGreaterEqual(ctrl.snapshot().last_successful_sync_at, first_ts)
+            ctrl.close_logger()
+
+    def test_async_preflight_fences_cancelled_and_late_competing_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, fake = self._make_controller(Path(tmp))
+            self.assertTrue(ctrl.begin_async_preflight())
+            self.assertTrue(ctrl.is_preflight_pending())
+            self.assertFalse(ctrl.can_close_immediately())
+
+            self.assertFalse(
+                ctrl.finish_async_preflight(
+                    PreflightResult(ok=True, reason="ok"),
+                    cancelled=True,
+                )
+            )
+            self.assertFalse(ctrl.is_preflight_pending())
+            self.assertIsNone(fake.started_with)
+            self.assertEqual(ctrl.snapshot().state, MonitorState.STOPPED)
             ctrl.close_logger()
 
 

@@ -1,4 +1,4 @@
-"""Tests for profile abstraction, preflight checks, and process inspection."""
+"""Tests for selective-profile preflight, safety checks, and process inspection."""
 
 from __future__ import annotations
 
@@ -30,28 +30,47 @@ class _StubInspector:
         return self._result
 
 
+def _write_valid_selective_config(
+    conf_dir: Path,
+    sync_dir: Path,
+    extra_config: str = "",
+    sync_list: str = "/Documents/*\n!*\n",
+) -> None:
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    (conf_dir / "config").write_text(
+        f'sync_dir = "{sync_dir}"\n{extra_config}',
+        encoding="utf-8",
+    )
+    (conf_dir / "sync_list").write_text(sync_list, encoding="utf-8")
+
+
+def _make_fake_onedrive(directory: Path) -> Path:
+    fake_bin = directory / "onedrive"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_bin, 0o755)
+    return fake_bin
+
+
 class ProfileAndPreflightTests(unittest.TestCase):
     def test_default_personal_profile_paths_and_no_token_read(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             conf = home / ".config" / "onedrive-personal"
-            conf.mkdir(parents=True)
+            sync_dir = home / "OneDrive-Personal"
+            _write_valid_selective_config(conf, sync_dir)
             # Create a sentinel token file with mode 0o000; preflight must not read it.
             token = conf / "refresh_token"
             token.write_text("secret-token", encoding="utf-8")
             os.chmod(token, 0o000)
             try:
-                fake_bin = home / "onedrive"
-                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                os.chmod(fake_bin, 0o755)
-
+                fake_bin = _make_fake_onedrive(home)
                 profile = default_personal_profile(
                     home=home,
                     executable_resolver=lambda _name: str(fake_bin),
                 )
                 self.assertEqual(profile.name, "personal")
                 self.assertEqual(profile.config_dir, conf)
-                self.assertEqual(profile.sync_dir, home / "OneDrive-Personal")
+                self.assertEqual(profile.sync_dir, sync_dir)
                 self.assertEqual(
                     profile.state_dir,
                     home / ".local" / "state" / "onedrive-personal",
@@ -63,14 +82,17 @@ class ProfileAndPreflightTests(unittest.TestCase):
                         ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear")
                     ),
                 )
-                self.assertTrue(result.ok)
+                self.assertTrue(result.ok, result.reason)
             finally:
                 os.chmod(token, 0o600)
 
     def test_missing_backend_executable_blocks_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            (home / ".config" / "onedrive-personal").mkdir(parents=True)
+            _write_valid_selective_config(
+                home / ".config" / "onedrive-personal",
+                home / "OneDrive-Personal",
+            )
             profile = default_personal_profile(
                 home=home,
                 executable_resolver=lambda _name: None,
@@ -85,9 +107,7 @@ class ProfileAndPreflightTests(unittest.TestCase):
     def test_missing_config_dir_blocks_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            fake_bin = home / "onedrive"
-            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-            os.chmod(fake_bin, stat.S_IRWXU)
+            fake_bin = _make_fake_onedrive(home)
             profile = ProfileConfig(
                 name="personal",
                 display_name="Personal",
@@ -103,15 +123,16 @@ class ProfileAndPreflightTests(unittest.TestCase):
                 _StubInspector(ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear")),
             )
             self.assertFalse(result.ok)
-            self.assertIn("does not exist", result.reason)
+            self.assertIn("missing or invalid", result.reason)
 
     def test_competing_process_blocks_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            (home / ".config" / "onedrive-personal").mkdir(parents=True)
-            fake_bin = home / "onedrive"
-            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-            os.chmod(fake_bin, 0o755)
+            _write_valid_selective_config(
+                home / ".config" / "onedrive-personal",
+                home / "OneDrive-Personal",
+            )
+            fake_bin = _make_fake_onedrive(home)
             profile = default_personal_profile(
                 home=home,
                 executable_resolver=lambda _name: str(fake_bin),
@@ -161,6 +182,83 @@ class ProfileAndPreflightTests(unittest.TestCase):
             res = inspector.check_competing()
             self.assertEqual(res.status, ProcessCheckStatus.INSPECTION_FAILED)
             self.assertFalse(res.is_clear)
+
+    def test_fail_closed_missing_config_or_sync_list_or_root_exclusion(self) -> None:
+        clear = _StubInspector(ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear"))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fake_bin = _make_fake_onedrive(home)
+            conf = home / ".config" / "onedrive-personal"
+            sync_dir = home / "OneDrive-Personal"
+            conf.mkdir(parents=True)
+            profile = default_personal_profile(
+                home=home, executable_resolver=lambda _n: str(fake_bin)
+            )
+
+            # Missing config file
+            self.assertFalse(validate_profile_preflight(profile, clear).ok)
+
+            # Missing sync_list
+            (conf / "config").write_text(f'sync_dir = "{sync_dir}"\n', encoding="utf-8")
+            self.assertFalse(validate_profile_preflight(profile, clear).ok)
+
+            # Empty sync_list
+            (conf / "sync_list").write_text("# comment only\n", encoding="utf-8")
+            self.assertFalse(validate_profile_preflight(profile, clear).ok)
+
+            # Missing root-file exclusion
+            (conf / "sync_list").write_text("/Documents/*\n", encoding="utf-8")
+            res = validate_profile_preflight(profile, clear)
+            self.assertFalse(res.ok)
+            self.assertIn("exclude sync root files", res.reason)
+
+            # Accepted when sync_root_files = "false" is set in config
+            (conf / "config").write_text(
+                f'sync_dir = "{sync_dir}"\nsync_root_files = "false"\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(validate_profile_preflight(profile, clear).ok)
+
+    def test_unsafe_options_mismatched_sync_dir_ambiguous_keys_and_symlinks(self) -> None:
+        clear = _StubInspector(ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear"))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fake_bin = _make_fake_onedrive(home)
+            conf = home / ".config" / "onedrive-personal"
+            sync_dir = home / "OneDrive-Personal"
+            profile = default_personal_profile(
+                home=home, executable_resolver=lambda _n: str(fake_bin)
+            )
+
+            for unsafe in ("resync = \"true\"\n", "upload_only = \"true\"\n"):
+                _write_valid_selective_config(conf, sync_dir, extra_config=unsafe)
+                res = validate_profile_preflight(profile, clear)
+                self.assertFalse(res.ok)
+                self.assertIn("Unsafe", res.reason)
+
+            # Mismatched sync_dir
+            _write_valid_selective_config(conf, home / "OtherFolder")
+            res = validate_profile_preflight(profile, clear)
+            self.assertFalse(res.ok)
+            self.assertIn("does not match", res.reason)
+
+            # Duplicate/ambiguous key
+            _write_valid_selective_config(
+                conf, sync_dir, extra_config=f'sync_dir = "{sync_dir}"\n'
+            )
+            res = validate_profile_preflight(profile, clear)
+            self.assertFalse(res.ok)
+            self.assertIn("duplicate", res.reason.lower())
+
+            # Symlink sync_list rejected
+            _write_valid_selective_config(conf, sync_dir)
+            target = home / "real_sync_list"
+            target.write_text("/Documents/*\n!*\n", encoding="utf-8")
+            (conf / "sync_list").unlink()
+            (conf / "sync_list").symlink_to(target)
+            res = validate_profile_preflight(profile, clear)
+            self.assertFalse(res.ok)
+            self.assertIn("symlink", res.reason.lower())
 
 
 if __name__ == "__main__":

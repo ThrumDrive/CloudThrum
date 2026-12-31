@@ -1,4 +1,4 @@
-"""Tests for bounded private rotating logger and error resilience."""
+"""Tests for bounded private rotating logger and adverse error handling."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cloudthrum.core.logging_utils import PrivateRotatingLogger
 
@@ -35,6 +36,39 @@ class PrivateRotatingLoggerTests(unittest.TestCase):
             self.assertIsNotNone(logger.last_error)
             self.assertEqual(len(errors), 1)
             logger.close()
+
+    def test_symlink_log_rejected_and_emit_error_propagates(self) -> None:
+        errors: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real = base / "real.log"
+            real.write_text("", encoding="utf-8")
+            sym = base / "state" / "cloudthrum.log"
+            sym.parent.mkdir(mode=0o700)
+            sym.symlink_to(real)
+
+            logger = PrivateRotatingLogger(sym, on_error=errors.append)
+            self.assertFalse(logger.write_line("test"))
+            self.assertIsNotNone(logger.last_error)
+            logger.close()
+
+            # Injected handler write/rotation error must return False and record error.
+            errors2: list[str] = []
+            good_log = base / "state2" / "cloudthrum.log"
+            logger2 = PrivateRotatingLogger(good_log, on_error=errors2.append)
+            self.assertTrue(logger2.write_line("refresh_token=secret123"))
+            assert logger2._handler is not None
+            with patch.object(
+                logger2._handler, "emit", side_effect=OSError("disk full")
+            ):
+                self.assertFalse(logger2.write_line("second line"))
+                self.assertIsNotNone(logger2.last_error)
+                self.assertEqual(len(errors2), 1)
+            logger2.close()
+
+            content = good_log.read_text(encoding="utf-8")
+            self.assertNotIn("refresh_token", content)
+            self.assertIn("[REDACTED]", content)
 
 
 if __name__ == "__main__":

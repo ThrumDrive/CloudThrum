@@ -1,8 +1,8 @@
-# CloudThrum Architecture (G3-A)
+# CloudThrum Architecture (G3-A-R1)
 
 ## 1. Overview
 
-CloudThrum is a native graphical cloud synchronization manager for Googlebooks and desktop Linux, initially wrapping the `abraunegg/onedrive` CLI client in `--monitor` mode.
+CloudThrum is a native graphical cloud synchronization manager for Googlebooks and desktop Linux, initially wrapping the `abraunegg/onedrive` `2.5.12` CLI client in `--monitor` mode.
 
 The G3-A increment replaces the single-file G1–G2 prototype (`qualification/g1-g2/manager.py`, preserved byte-for-byte) with a modular Python 3.13 / PyQt6 architecture that cleanly separates portable domain logic from Qt/Wayland UI and `QProcess` integration.
 
@@ -15,60 +15,52 @@ src/cloudthrum/
 ├── core/
 │   ├── __init__.py
 │   ├── controller.py        # MonitorController & BackendProcess protocol
-│   ├── decoding.py          # Incremental UTF-8 decoder & bounded line buffer
+│   ├── decoding.py          # Bounded IncrementalLineDecoder & DecodedRecord
 │   ├── history.py           # Bounded UI/diagnostic line history
-│   ├── locking.py           # Per-user advisory flock instance lock
-│   ├── logging_utils.py     # Bounded private rotating file logger
+│   ├── locking.py           # Hardened per-user advisory flock instance lock
+│   ├── logging_utils.py     # Hardened bounded private rotating file logger
 │   ├── process_check.py     # Conservative competing-process inspection
-│   ├── profile.py           # ProfileConfig model & preflight validation
-│   └── state.py             # SyncStateMachine & conservative output parser
+│   ├── profile.py           # Read-only fail-closed selective-profile preflight
+│   └── state.py             # Anchored OneDrive 2.5.12 SyncStateMachine
 └── qt/
     ├── __init__.py
-    ├── main_window.py       # CloudThrumWindow (Wayland-ready, async close)
+    ├── main_window.py       # CloudThrumWindow (off-thread preflight, async close)
     ├── process_adapter.py   # QtBackendProcess wrapping QProcess
     └── theme.py             # Warm-neutral stylesheet (no blue accents)
 ```
 
 ## 3. Core Design Boundaries
 
-### 3.1 Profile Model (`cloudthrum.core.profile`)
+### 3.1 Read-Only Selective-Profile Preflight (`cloudthrum.core.profile`)
 
 - `ProfileConfig` explicitly models `name`, `display_name`, `config_dir`, `sync_dir`, `state_dir`, `lock_file`, `log_file`, and `backend_executable`.
 - G3-A defaults exclusively to the existing personal profile (`~/.config/onedrive-personal`, `~/OneDrive-Personal`, `~/.local/state/onedrive-personal`).
-- CloudThrum never reads token contents (`refresh_token`, etc.) and never accesses school accounts.
-- `validate_profile_preflight()` verifies the executable, configuration directory, and absence of competing `onedrive` processes before launching.
+- **Fail-closed selective preflight** (distinct from future M2 graphical selection editing):
+  - Read-only validation of regular non-symlink `config` and `sync_list` files.
+  - Verifies `sync_dir` matches the expected profile root, rejects duplicate/malformed config keys, and blocks unsafe options (`resync`, `upload_only`, `download_only`, `local_first`, `force_sync`).
+  - Verifies non-empty `sync_list` with at least one positive inclusion rule and explicit root-file exclusion (`sync_root_files = "false"` in `config` or `!*` / `!/*` / `!/` in `sync_list`, per OneDrive 2.5.12 semantics).
+  - Never reads token contents (`refresh_token`, etc.), never edits configuration files, and never accesses school accounts.
 
 ### 3.2 Single-Instance & Competing Process Protection (`locking.py`, `process_check.py`)
 
-- **Advisory lock**: `InstanceLock` acquires a private per-user `fcntl.flock(LOCK_EX | LOCK_NB)` lock inside a `0o700` state directory (`0o600` lock file) before automatic startup, and holds it for the application's lifetime.
+- **Advisory lock**: `InstanceLock` acquires a private per-user `fcntl.flock(LOCK_EX | LOCK_NB)` lock inside a `0o700` state directory (`0o600` regular lock file), rejecting symlinks, non-regular files, and unsafe UID ownership, and closing descriptors on every failure path.
 - **Limitation**: External `onedrive` invocations or third-party tools that do not honor CloudThrum's advisory lock can still race; this lock does not claim universal exclusion.
-- **Process inspection**: `PgrepProcessInspector` runs `pgrep -x onedrive` (no shell, bounded timeout). If a competing process is detected **or** process inspection fails, CloudThrum conservatively blocks startup and reports an actionable message. CloudThrum **never** kills competing processes.
+- **Non-blocking process inspection**: `CloudThrumWindow` executes preflight (`PgrepProcessInspector`) off the GUI thread with generation-based cancellation/stale-result fencing and a final competing-process check before launching `QProcess`. CloudThrum **never** kills competing processes.
 
-### 3.3 Subprocess Execution & State Machine (`controller.py`, `state.py`, `process_adapter.py`)
+### 3.3 Anchored Subprocess Output & State Machine (`controller.py`, `state.py`)
 
 - `QtBackendProcess` invokes `QProcess` with explicit `argv` (`["--confdir=<path>", "--monitor"]`) and no shell.
-- On GUI launch, automatic monitoring starts only after preflight passes. Manual start and stop remain available.
-- `SyncStateMachine` distinguishes:
-  - `STOPPED`
-  - `STARTING`
-  - `BACKEND_RUNNING`
-  - `MONITORING_INITIALIZED`
-  - `INITIAL_RECONCILIATION`
-  - `SYNCED` (records `last_successful_sync_at` only on explicit completion markers)
-  - `DEGRADED` (errors or ambiguous failure signals)
-  - `STOPPING`
-  - `FAILED`
-- Unknown or unparseable output **never** establishes `SYNCED`.
-- Unexpected exits (including exit code `0` when stop was not requested) and crashes transition to `FAILED` with explicit `ExitKind` (`NORMAL`, `CRASH`, `UNEXPECTED`). CloudThrum does **not** automatically restart the backend after unexpected exit; `onedrive` handles transient network reconnects internally.
+- `SyncStateMachine` uses **anchored** OneDrive `2.5.12` line patterns and distinguishes:
+  - `STOPPED`, `STARTING`, `BACKEND_RUNNING`, `MONITORING_INITIALIZED`, `INITIAL_RECONCILIATION`, `RECONCILING` (subsequent sync activity), `SYNCED` (updates `last_successful_sync_at` and clears stale `last_error`), `DEGRADED`, `STOPPING`, and `FAILED`.
+- Unknown, negative, or truncated output **never** establishes `SYNCED`. Process running (`BACKEND_RUNNING`) is never equated with cloud consistency (`SYNCED`).
+- `MonitorController` notifies observers whenever any `StateSnapshot` field changes.
+- Unexpected exits (including exit code `0` when stop was not requested) and crashes transition to `FAILED` with explicit `ExitKind` (`NORMAL`, `CRASH`, `UNEXPECTED`), with no automatic restart.
 
-### 3.4 Incremental Decoding, History & Logging (`decoding.py`, `history.py`, `logging_utils.py`)
+### 3.4 Bounded Decoding, History & Hardened Logging (`decoding.py`, `logging_utils.py`)
 
-- `IncrementalLineDecoder` uses `codecs.getincrementaldecoder("utf-8")(errors="replace")` with bounded line buffering and flushes any trailing bytes/partial line on process exit.
-- `BoundedLineBuffer` and `QPlainTextEdit.setMaximumBlockCount` bound memory usage.
-- `PrivateRotatingLogger` writes to a `0o700` directory / `0o600` rotating log file (`maxBytes`, `backupCount`). I/O or permission errors are captured without crashing the application or blocking shutdown.
+- `IncrementalLineDecoder` uses `codecs.getincrementaldecoder("utf-8")(errors="replace")` and emits `DecodedRecord(text, truncated)` bounded to `max_line_bytes` for both oversized complete and partial lines. Truncated records are ineligible for status interpretation.
+- `PrivateRotatingLogger` enforces non-symlink `0o700` directories and `0o600` regular files owned by the current UID, sanitizes control characters and obvious token patterns, bounds rotated files, and surfaces handler write/rotation errors truthfully via `handleError` without crashing or blocking shutdown.
 
-### 3.5 Asynchronous Shutdown (`main_window.py`)
+### 3.5 Lifecycle & Asynchronous Shutdown (`main_window.py`, `app.py`)
 
-- Stopping or closing terminates **only** the owned `QProcess` asynchronously (`terminate()`), with no GUI blocking waits (`waitForFinished`), no automatic `kill()`, and no abandonment on timeout.
-- Closing while active prompts for confirmation. When confirmed, the window remains alive with shutdown-pending status until the backend exits cleanly, then closes and releases `InstanceLock`.
-- The UI explicitly informs the user that closing stops monitoring and host-level automatic startup is not established.
+- `CloudThrumWindow` cancels any pending autostart `QTimer` before accepting close, fences callbacks after close (`_closed`), retains `InstanceLock` until the owned process has fully stopped and the window/application exits, and performs asynchronous `terminate()` without GUI blocking waits or automatic `kill()`.

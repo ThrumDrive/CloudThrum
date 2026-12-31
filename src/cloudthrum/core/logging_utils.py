@@ -1,24 +1,60 @@
-"""Bounded private rotating file logger that never crashes or blocks shutdown."""
+"""Bounded private rotating file logger with symlink/ownership hardening."""
 
 from __future__ import annotations
 
 import logging
 import logging.handlers
 import os
+import re
+import stat
 from collections.abc import Callable
 from pathlib import Path
 
+_SECRET_PATTERN = re.compile(
+    r"(refresh_token|access_token|bearer\s+[a-z0-9._-]+)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_log_line(line: str, max_chars: int = 8192) -> str:
+    """Strip control characters and redact obvious token-like patterns."""
+    cleaned = "".join(ch if (ch >= " " or ch == "\t") else " " for ch in line)
+    cleaned = _SECRET_PATTERN.sub("[REDACTED]", cleaned)
+    if len(cleaned) > max_chars:
+        return cleaned[:max_chars] + " [truncated]"
+    return cleaned
+
 
 class _PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
-    """RotatingFileHandler enforcing 0o600 permissions on created/rotated files."""
+    """RotatingFileHandler enforcing private files and surfacing emit/rotation errors."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        self.last_emit_error: Exception | None = None
+        super().__init__(*args, **kwargs)
 
     def _open(self):  # type: ignore[override]
-        stream = super()._open()
+        target = Path(self.baseFilename)
+        if target.is_symlink():
+            raise OSError(f"Refusing symlink log file: {target}")
+        flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(self.baseFilename, flags, 0o600)
         try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Log file is not a regular file: {target}")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise OSError(f"Unsafe ownership on log file: {target}")
             os.chmod(self.baseFilename, 0o600)
-        except OSError:
-            pass
-        return stream
+        except Exception:
+            os.close(fd)
+            raise
+        return os.fdopen(fd, self.mode, encoding=self.encoding)
+
+    def handleError(self, record: logging.LogRecord) -> None:  # type: ignore[override]
+        _, exc, _ = os.sys.exc_info()
+        self.last_emit_error = exc if isinstance(exc, Exception) else OSError("log emit error")
 
 
 class PrivateRotatingLogger:
@@ -42,12 +78,26 @@ class PrivateRotatingLogger:
         self._logger.propagate = False
         self._error_reported = False
 
+    def _validate_parent_dir(self) -> None:
+        parent = self.log_file.parent
+        for candidate in reversed([parent, *parent.parents]):
+            if candidate.is_symlink():
+                raise OSError(f"Refusing symlink in log directory path: {candidate}")
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if parent.is_symlink():
+            raise OSError(f"Log directory must not be a symlink: {parent}")
+        st = os.lstat(parent)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Log parent is not a directory: {parent}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise OSError(f"Unsafe ownership on log directory: {parent}")
+        os.chmod(parent, 0o700)
+
     def _ensure_handler(self) -> _PrivateRotatingFileHandler | None:
         if self._handler is not None:
             return self._handler
         try:
-            self.log_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chmod(self.log_file.parent, 0o700)
+            self._validate_parent_dir()
             handler = _PrivateRotatingFileHandler(
                 self.log_file,
                 maxBytes=self.max_bytes,
@@ -78,6 +128,8 @@ class PrivateRotatingLogger:
         handler = self._ensure_handler()
         if handler is None:
             return False
+        handler.last_emit_error = None
+        sanitized = sanitize_log_line(line)
         try:
             record = self._logger.makeRecord(
                 self._logger.name,
@@ -85,10 +137,15 @@ class PrivateRotatingLogger:
                 fn="",
                 lno=0,
                 msg="%s",
-                args=(line,),
+                args=(sanitized,),
                 exc_info=None,
             )
             handler.emit(record)
+            if handler.last_emit_error is not None:
+                self._record_error(
+                    f"Activity log write failed ({handler.last_emit_error})."
+                )
+                return False
             return True
         except Exception as exc:
             self._record_error(f"Activity log write failed ({exc}).")

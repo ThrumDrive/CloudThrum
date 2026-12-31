@@ -1,47 +1,60 @@
-# G3-A Reversible Native Installation & Verification Guide
+# G3-A-R1 Reversible Frozen-Revision Installation & Verification Guide
 
 > [!WARNING]
 > **Do not install or launch the G3-A candidate against your operational OneDrive profile without explicit owner approval.**
-> Never overwrite the existing G1–G2 installed application or `~/.config/onedrive-personal`.
+> Never overwrite the existing G1–G2 installed application, `~/.config/onedrive-personal`, or any unrecognized existing files.
 
-## 1. Candidate Launcher Installation (User-Local & Reversible)
+## 1. Frozen-Revision Candidate Installation (User-Local & Reversible)
 
-These instructions register a **separate** candidate launcher (`cloudthrum-g3a`) under `~/.local/` so the G1–G2 installation remains completely untouched.
-
-Assuming the repository is at `/path/to/cloudthrum` (for example `/mnt/shared/Documents/Dev/cloudthrum` or your Apps Lab shared mount):
+Install from the **exact frozen git commit** into a separate versioned user-local directory (never pointing a launcher at a mutable git checkout):
 
 ```bash
-mkdir -p ~/.local/bin ~/.local/share/applications
-
-cat > ~/.local/bin/cloudthrum-g3a << 'EOF'
-#!/usr/bin/env bash
 set -euo pipefail
 REPO_DIR="/path/to/cloudthrum"
-export PYTHONPATH="${REPO_DIR}/src${PYTHONPATH:+:${PYTHONPATH}}"
-exec python3 -m cloudthrum.app "$@"
-EOF
-chmod 0755 ~/.local/bin/cloudthrum-g3a
+COMMIT_SHA="8d9fda2966c4c15e02f6d213050952b1a2a2d83a"
+VERSION_DIR="${HOME}/.local/share/cloudthrum/versions/g3-a-r1-${COMMIT_SHA:0:7}"
+LAUNCHER="${HOME}/.local/bin/cloudthrum-g3a-r1"
+DESKTOP_FILE="${HOME}/.local/share/applications/cloudthrum-g3a-r1.desktop"
 
-cat > ~/.local/share/applications/cloudthrum-g3a.desktop << EOF
+for target in "${VERSION_DIR}" "${LAUNCHER}" "${DESKTOP_FILE}"; do
+  if [ -e "${target}" ] || [ -L "${target}" ]; then
+    echo "Refusing to overwrite existing path: ${target}" >&2
+    exit 1
+  fi
+done
+
+mkdir -p "${VERSION_DIR}" "${HOME}/.local/bin" "${HOME}/.local/share/applications"
+git -C "${REPO_DIR}" archive --format=tar "${COMMIT_SHA}" src | tar -xf - -C "${VERSION_DIR}"
+
+cat > "${LAUNCHER}" << EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONPATH="${VERSION_DIR}/src\${PYTHONPATH:+:\${PYTHONPATH}}"
+exec python3 -m cloudthrum.app "\$@"
+EOF
+chmod 0755 "${LAUNCHER}"
+
+cat > "${DESKTOP_FILE}" << EOF
 [Desktop Entry]
 Type=Application
-Name=CloudThrum (G3-A Candidate)
-Comment=Graphical OneDrive monitor (G3-A candidate)
-Exec=${HOME}/.local/bin/cloudthrum-g3a
+Name=CloudThrum (G3-A-R1 Candidate)
+Comment=Graphical OneDrive monitor (G3-A-R1 frozen candidate)
+Exec=${LAUNCHER}
 Terminal=false
 Categories=Utility;Network;
 StartupNotify=true
 EOF
-chmod 0644 ~/.local/share/applications/cloudthrum-g3a.desktop
+chmod 0644 "${DESKTOP_FILE}"
 ```
 
 ## 2. Rollback
 
-To completely remove the G3-A candidate launcher without affecting G1–G2 or OneDrive configuration:
+To completely remove the G3-A-R1 candidate installation without affecting G1–G2 or OneDrive configuration:
 
 ```bash
-rm -f ~/.local/bin/cloudthrum-g3a
-rm -f ~/.local/share/applications/cloudthrum-g3a.desktop
+rm -f "${HOME}/.local/bin/cloudthrum-g3a-r1"
+rm -f "${HOME}/.local/share/applications/cloudthrum-g3a-r1.desktop"
+rm -rf "${HOME}/.local/share/cloudthrum/versions/g3-a-r1-"*
 ```
 
 ## 3. Apps Lab Native Verification Commands
@@ -54,13 +67,3 @@ sha256sum -c qualification/g1-g2/SHA256SUMS
 PYTHONPATH=src python3 -m unittest discover -s tests/portable -v
 QT_QPA_PLATFORM=offscreen PYTHONPATH=src python3 -m unittest discover -s tests/qt -v
 ```
-
-## 4. Physical Googlebook Qualification Checklist (Pending Owner Execution)
-
-1. **Automatic launch**: Launch `CloudThrum (G3-A Candidate)` from the desktop launcher; verify preflight passes and monitoring starts automatically.
-2. **Duplicate rejection**: Attempt to launch a second instance; verify the advisory lock rejects it cleanly without disrupting the running instance.
-3. **Initial sync & state reporting**: Verify status transitions through initialization/reconciliation to synchronized status.
-4. **Minimization & terminal independence**: Minimize the window and close any launcher terminal; verify monitoring continues uninterrupted.
-5. **Synthetic folder changes**: Verify remote and local changes in a synthetic test folder synchronize cleanly.
-6. **Graceful stop & close**: Stop monitoring and close the window; verify asynchronous shutdown completes with exit code `0` and no orphan `onedrive` process.
-7. **Rollback**: Execute the rollback commands above and verify clean removal.

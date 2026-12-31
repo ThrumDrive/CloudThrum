@@ -40,7 +40,12 @@ class QProcessIntegrationTests(unittest.TestCase):
         cls._app = QApplication.instance() or QApplication(sys.argv)
 
     def _build(self, home: Path, exe: Path) -> MonitorController:
-        (home / ".config" / "onedrive-personal").mkdir(parents=True, exist_ok=True)
+        conf = home / ".config" / "onedrive-personal"
+        conf.mkdir(parents=True, exist_ok=True)
+        sync_dir = home / "OneDrive-Personal"
+        (conf / "config").write_text(f'sync_dir = "{sync_dir}"\n', encoding="utf-8")
+        (conf / "sync_list").write_text("/Documents/*\n!*\n", encoding="utf-8")
+
         profile = default_personal_profile(
             home=home,
             executable_resolver=lambda _n: str(exe),

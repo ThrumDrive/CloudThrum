@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 from cloudthrum.core.controller import MonitorController
 from cloudthrum.core.locking import InstanceLock, LockAcquisitionError
@@ -73,6 +72,15 @@ def build_application(
         auto_start=auto_start,
     )
     window_holder.append(window)
+
+    def _on_about_to_quit() -> None:
+        if controller.is_running():
+            controller.request_stop()
+        controller.close_logger()
+        if controller.can_close_immediately():
+            lock.release()
+
+    app.aboutToQuit.connect(_on_about_to_quit)
     return app, window, lock, 0
 
 

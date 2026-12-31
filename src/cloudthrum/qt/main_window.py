@@ -1,8 +1,10 @@
-"""Main CloudThrum PyQt6 window with asynchronous graceful shutdown."""
+"""Main CloudThrum PyQt6 window with non-blocking preflight and async shutdown."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QTimer
+from concurrent.futures import ThreadPoolExecutor
+
+from PyQt6.QtCore import QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -16,11 +18,14 @@ from PyQt6.QtWidgets import (
 
 from cloudthrum.core.controller import MonitorController
 from cloudthrum.core.locking import InstanceLock
+from cloudthrum.core.profile import PreflightResult
 from cloudthrum.core.state import MonitorState, StateSnapshot
 
 
 class CloudThrumWindow(QWidget):
     """Primary graphical window for CloudThrum G3-A."""
+
+    _preflight_done = pyqtSignal(int, object)
 
     def __init__(
         self,
@@ -34,6 +39,14 @@ class CloudThrumWindow(QWidget):
         self._instance_lock = instance_lock
         self._auto_start = auto_start
         self._close_after_stop = False
+        self._closed = False
+        self._preflight_generation = 0
+        self._preflight_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="cloudthrum-preflight",
+        )
+
+        self._preflight_done.connect(self._handle_preflight_done)
 
         self.setWindowTitle("CloudThrum")
         self.setMinimumSize(460, 360)
@@ -74,7 +87,7 @@ class CloudThrumWindow(QWidget):
         self.start_button.setAccessibleDescription(
             "Run preflight checks and start OneDrive background monitoring."
         )
-        self.start_button.clicked.connect(self._controller.preflight_and_start)
+        self.start_button.clicked.connect(self.start_monitoring)
         buttons.addWidget(self.start_button)
 
         self.stop_button = QPushButton("Stop monitoring")
@@ -83,7 +96,7 @@ class CloudThrumWindow(QWidget):
             "Gracefully stop the owned OneDrive monitoring process."
         )
         self.stop_button.setEnabled(False)
-        self.stop_button.clicked.connect(self._controller.request_stop)
+        self.stop_button.clicked.connect(self.stop_monitoring)
         buttons.addWidget(self.stop_button)
 
         layout.addLayout(buttons)
@@ -105,17 +118,66 @@ class CloudThrumWindow(QWidget):
         footer.setObjectName("subtitle")
         layout.addWidget(footer)
 
+        self._autostart_timer = QTimer(self)
+        self._autostart_timer.setSingleShot(True)
+        self._autostart_timer.timeout.connect(self.start_monitoring)
         if self._auto_start:
-            QTimer.singleShot(0, self._controller.preflight_and_start)
+            self._autostart_timer.start(0)
+
+    def start_monitoring(self) -> None:
+        """Run preflight off the GUI thread with stale-result fencing."""
+        if self._closed or self._close_after_stop:
+            return
+        if not self._controller.begin_async_preflight():
+            return
+
+        self._preflight_generation += 1
+        generation = self._preflight_generation
+
+        def _worker() -> None:
+            try:
+                result = self._controller.run_preflight_checks()
+            except Exception as exc:
+                result = PreflightResult(
+                    ok=False,
+                    reason=f"Preflight check failed unexpectedly: {exc}",
+                )
+            self._preflight_done.emit(generation, result)
+
+        self._preflight_executor.submit(_worker)
+
+    def stop_monitoring(self) -> None:
+        """Cancel pending preflight/startup or request async backend stop."""
+        if self._closed:
+            return
+        if self._autostart_timer.isActive():
+            self._autostart_timer.stop()
+        self._preflight_generation += 1
+        self._controller.request_stop()
+
+    def _handle_preflight_done(self, generation: int, result: PreflightResult) -> None:
+        stale_or_closed = (
+            self._closed
+            or self._close_after_stop
+            or generation != self._preflight_generation
+        )
+        self._controller.finish_async_preflight(result, cancelled=stale_or_closed)
+        if self._close_after_stop and self._controller.can_close_immediately() and not self._closed:
+            QTimer.singleShot(0, self.close)
 
     def append_output_line(self, line: str) -> None:
         """Append a single decoded line to the bounded activity view."""
+        if self._closed:
+            return
         self.output.appendPlainText(line)
 
     def apply_state(self, snapshot: StateSnapshot) -> None:
         """Update UI controls and status banner from a StateSnapshot."""
+        if self._closed:
+            return
+
         self.status_label.setText(snapshot.state.label)
-        if snapshot.state in (MonitorState.FAILED,):
+        if snapshot.state == MonitorState.FAILED:
             severity = "error"
         elif snapshot.state in (MonitorState.DEGRADED, MonitorState.STOPPING):
             severity = "warning"
@@ -130,7 +192,11 @@ class CloudThrumWindow(QWidget):
             self.last_sync_label.setText(f"Last observed successful sync: {ts}")
 
         is_idle = snapshot.state in (MonitorState.STOPPED, MonitorState.FAILED)
-        self.start_button.setEnabled(is_idle and not self._close_after_stop)
+        self.start_button.setEnabled(
+            is_idle
+            and not self._close_after_stop
+            and not self._controller.is_preflight_pending()
+        )
         self.stop_button.setEnabled(
             not is_idle and snapshot.state != MonitorState.STOPPING
         )
@@ -150,7 +216,10 @@ class CloudThrumWindow(QWidget):
         return answer == QMessageBox.StandardButton.Yes
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Asynchronously stop owned backend without blocking the GUI thread."""
+        """Cancel pending autostart, stop backend asynchronously, retain lock until stopped."""
+        if self._autostart_timer.isActive():
+            self._autostart_timer.stop()
+
         if not self._controller.can_close_immediately():
             if self._controller.snapshot().shutdown_pending or self._close_after_stop:
                 self.append_output_line(
@@ -164,10 +233,14 @@ class CloudThrumWindow(QWidget):
                 return
 
             self._close_after_stop = True
+            self._preflight_generation += 1
             self._controller.request_stop()
             event.ignore()
             return
 
+        self._closed = True
+        self._preflight_generation += 1
+        self._preflight_executor.shutdown(wait=False, cancel_futures=True)
         self._controller.close_logger()
         if self._instance_lock is not None:
             self._instance_lock.release()

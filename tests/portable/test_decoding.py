@@ -1,4 +1,4 @@
-"""Tests for incremental UTF-8 decoding and bounded line buffering."""
+"""Tests for incremental UTF-8 decoding and bounded line records."""
 
 from __future__ import annotations
 
@@ -28,6 +28,25 @@ class IncrementalLineDecoderTests(unittest.TestCase):
         lines = decoder.feed(b"1234567890")
         self.assertEqual(lines, ["12345678"])
         self.assertEqual(decoder.flush(), ["90"])
+
+    def test_oversized_complete_and_partial_lines_mark_all_segments_truncated(self) -> None:
+        decoder = IncrementalLineDecoder(max_line_bytes=8)
+        records = decoder.feed_records(b"abcdefghij\nnormal\n")
+        self.assertEqual(len(records), 3)
+        self.assertEqual(records[0].text, "abcdefgh")
+        self.assertTrue(records[0].truncated)
+        self.assertEqual(records[1].text, "ij")
+        self.assertTrue(records[1].truncated)
+        self.assertEqual(records[2].text, "normal")
+        self.assertFalse(records[2].truncated)
+
+    def test_huge_chunk_is_bounded_and_flushed_cleanly(self) -> None:
+        decoder = IncrementalLineDecoder(max_line_bytes=64)
+        records = decoder.feed_records(b"x" * 1000)
+        records.extend(decoder.flush_records())
+        self.assertTrue(all(len(rec.text) <= 64 for rec in records))
+        self.assertTrue(all(rec.truncated for rec in records))
+        self.assertEqual("".join(rec.text for rec in records), "x" * 1000)
 
 
 if __name__ == "__main__":

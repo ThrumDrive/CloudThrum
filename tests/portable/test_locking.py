@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cloudthrum.core.locking import InstanceLock
+from cloudthrum.core.locking import InstanceLock, LockAcquisitionError
 
 
 class InstanceLockTests(unittest.TestCase):
@@ -27,7 +27,6 @@ class InstanceLockTests(unittest.TestCase):
             self.assertFalse(lock2.acquire())
             self.assertFalse(lock2.is_acquired)
 
-            # Verify private permissions when filesystem supports POSIX modes.
             dir_mode = stat.S_IMODE(os.stat(state_dir).st_mode)
             file_mode = stat.S_IMODE(os.stat(lock_path).st_mode)
             if os.name == "posix" and not str(lock_path).startswith("/mnt/shared"):
@@ -67,6 +66,23 @@ class InstanceLockTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
             finally:
                 lock1.release()
+
+    def test_symlink_and_nonregular_lock_targets_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / "real.lock"
+            target.write_text("", encoding="utf-8")
+            symlink_lock = base / "state" / "cloudthrum.lock"
+            symlink_lock.parent.mkdir(mode=0o700)
+            symlink_lock.symlink_to(target)
+
+            with self.assertRaises(LockAcquisitionError):
+                InstanceLock(symlink_lock).acquire()
+
+            fifo_lock = base / "state" / "fifo.lock"
+            os.mkfifo(fifo_lock)
+            with self.assertRaises(LockAcquisitionError):
+                InstanceLock(fifo_lock).acquire()
 
 
 if __name__ == "__main__":

@@ -1,15 +1,38 @@
-"""Private per-user advisory instance locking."""
+"""Private per-user advisory instance locking with symlink and ownership checks."""
 
 from __future__ import annotations
 
 import errno
 import fcntl
 import os
+import stat
 from pathlib import Path
 
 
 class LockAcquisitionError(RuntimeError):
-    """Raised when the advisory instance lock cannot be acquired."""
+    """Raised when the advisory instance lock cannot be acquired safely."""
+
+
+def _ensure_private_directory(directory: Path) -> None:
+    """Create or validate a private 0o700 directory owned by the current user."""
+    for candidate in reversed([directory, *directory.parents]):
+        if candidate.is_symlink():
+            raise LockAcquisitionError(
+                f"Refusing symlink in lock directory path: {candidate}"
+            )
+
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.is_symlink():
+        raise LockAcquisitionError(f"Lock directory must not be a symlink: {directory}")
+
+    st = os.lstat(directory)
+    if not stat.S_ISDIR(st.st_mode):
+        raise LockAcquisitionError(f"Lock path parent is not a directory: {directory}")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise LockAcquisitionError(
+            f"Lock directory has unsafe ownership (uid {st.st_uid}): {directory}"
+        )
+    os.chmod(directory, 0o700)
 
 
 class InstanceLock:
@@ -32,29 +55,48 @@ class InstanceLock:
         """Attempt non-blocking exclusive advisory lock acquisition.
 
         Returns True if acquired, False if another CloudThrum instance holds it.
-        Raises LockAcquisitionError on unexpected filesystem/permission failures.
+        Raises LockAcquisitionError on symlink, ownership, or filesystem failures.
         """
         if self._fd is not None:
             return True
 
         try:
-            self.lock_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chmod(self.lock_file.parent, 0o700)
-            fd = os.open(
-                self.lock_file,
-                os.O_CREAT | os.O_RDWR,
-                0o600,
-            )
-            os.chmod(self.lock_file, 0o600)
+            _ensure_private_directory(self.lock_file.parent)
         except OSError as exc:
             raise LockAcquisitionError(
-                f"Unable to open instance lock file {self.lock_file}: {exc}"
+                f"Unable to prepare lock directory {self.lock_file.parent}: {exc}"
             ) from exc
 
+        if self.lock_file.is_symlink():
+            raise LockAcquisitionError(
+                f"Refusing symlink lock file: {self.lock_file}"
+            )
+
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+
+        fd: int | None = None
         try:
+            fd = os.open(self.lock_file, flags, 0o600)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise LockAcquisitionError(
+                    f"Lock file is not a regular file: {self.lock_file}"
+                )
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise LockAcquisitionError(
+                    f"Lock file has unsafe ownership (uid {st.st_uid}): {self.lock_file}"
+                )
+            os.chmod(self.lock_file, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except LockAcquisitionError:
+            if fd is not None:
+                self._safe_close(fd)
+            raise
         except OSError as exc:
-            os.close(fd)
+            if fd is not None:
+                self._safe_close(fd)
             if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                 return False
             raise LockAcquisitionError(
@@ -81,6 +123,10 @@ class InstanceLock:
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
             pass
+        self._safe_close(fd)
+
+    @staticmethod
+    def _safe_close(fd: int) -> None:
         try:
             os.close(fd)
         except OSError:

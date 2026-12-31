@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
-from cloudthrum.core.decoding import IncrementalLineDecoder
+from cloudthrum.core.decoding import DecodedRecord, IncrementalLineDecoder
 from cloudthrum.core.history import BoundedLineBuffer
 from cloudthrum.core.logging_utils import PrivateRotatingLogger
 from cloudthrum.core.process_check import ProcessInspector
-from cloudthrum.core.profile import ProfileConfig, validate_profile_preflight
+from cloudthrum.core.profile import PreflightResult, ProfileConfig, validate_profile_preflight
 from cloudthrum.core.state import ExitKind, MonitorState, StateSnapshot, SyncStateMachine
 
 
@@ -60,6 +60,7 @@ class MonitorController:
         self._decoder = IncrementalLineDecoder()
         self._on_state_changed = on_state_changed
         self._on_line_logged = on_line_logged
+        self._preflight_pending = False
 
     def snapshot(self) -> StateSnapshot:
         """Return the current monitor state snapshot."""
@@ -73,14 +74,68 @@ class MonitorController:
         """Return True if the owned backend process is active."""
         return self._backend.is_running()
 
+    def is_preflight_pending(self) -> bool:
+        """Return True while an asynchronous preflight check is in progress."""
+        return self._preflight_pending
+
     def can_close_immediately(self) -> bool:
-        """Return True only when no owned backend process or shutdown is active."""
+        """Return True only when no owned backend, preflight, or shutdown is active."""
         snap = self._state_machine.snapshot()
-        return not self._backend.is_running() and not snap.shutdown_pending
+        return (
+            not self._backend.is_running()
+            and not self._preflight_pending
+            and not snap.shutdown_pending
+        )
+
+    def run_preflight_checks(self) -> PreflightResult:
+        """Run read-only preflight validation (safe to call from a worker thread)."""
+        return validate_profile_preflight(self.profile, self._inspector)
+
+    def begin_async_preflight(self) -> bool:
+        """Transition into STARTING for asynchronous preflight; returns False if busy."""
+        if self._backend.is_running() or self._preflight_pending:
+            return False
+        snap = self._state_machine.snapshot()
+        if snap.state in (MonitorState.STARTING, MonitorState.STOPPING):
+            return False
+
+        self._preflight_pending = True
+        self._decoder = IncrementalLineDecoder()
+        self._state_machine.on_start_requested()
+        self._notify_state()
+        return True
+
+    def finish_async_preflight(self, preflight: PreflightResult, cancelled: bool = False) -> bool:
+        """Complete async preflight on the GUI thread; fence stale/cancelled results."""
+        self._preflight_pending = False
+        snap = self._state_machine.snapshot()
+
+        if cancelled or snap.shutdown_pending or snap.state == MonitorState.STOPPING:
+            self._state_machine.on_stop_requested()
+            self._state_machine.on_process_finished(exit_code=0, crashed=False)
+            self._emit_line("Startup cancelled before backend launch.")
+            self._notify_state()
+            return False
+
+        if not preflight.ok:
+            self._state_machine.on_start_failed(preflight.reason)
+            self._emit_line(preflight.reason)
+            self._notify_state()
+            return False
+
+        # Final synchronous competing-process check immediately before launch.
+        final_check = self._inspector.check_competing()
+        if not final_check.is_clear:
+            self._state_machine.on_start_failed(final_check.message)
+            self._emit_line(final_check.message)
+            self._notify_state()
+            return False
+
+        return self._launch_backend()
 
     def preflight_and_start(self) -> bool:
-        """Validate profile prerequisites and start monitoring with explicit argv."""
-        if self._backend.is_running():
+        """Synchronously validate profile prerequisites and start monitoring."""
+        if self._backend.is_running() or self._preflight_pending:
             return False
 
         snap = self._state_machine.snapshot()
@@ -97,7 +152,9 @@ class MonitorController:
         self._decoder = IncrementalLineDecoder()
         self._state_machine.on_start_requested()
         self._notify_state()
+        return self._launch_backend()
 
+    def _launch_backend(self) -> bool:
         executable = self.profile.backend_executable
         assert executable is not None
         args = [
@@ -112,7 +169,6 @@ class MonitorController:
             self._emit_line(reason)
             self._notify_state()
             return False
-
         return True
 
     def request_stop(self) -> None:
@@ -141,8 +197,8 @@ class MonitorController:
 
     def on_backend_output(self, chunk: bytes) -> None:
         """Decode incremental UTF-8 output and update state conservatively."""
-        lines = self._decoder.feed(chunk)
-        self._process_decoded_lines(lines)
+        records = self._decoder.feed_records(chunk)
+        self._process_decoded_records(records)
 
     def on_backend_error(self, message: str) -> None:
         """Handle backend process launch/runtime error notifications."""
@@ -154,9 +210,9 @@ class MonitorController:
         self._notify_state()
 
     def on_backend_finished(self, exit_code: int, crashed: bool) -> None:
-        """Flush buffered output, classify exit, and close activity log safely."""
-        tail_lines = self._decoder.flush()
-        self._process_decoded_lines(tail_lines)
+        """Flush buffered output, classify exit, and update state."""
+        tail_records = self._decoder.flush_records()
+        self._process_decoded_records(tail_records)
 
         self._state_machine.on_process_finished(exit_code=exit_code, crashed=crashed)
         snap = self._state_machine.snapshot()
@@ -173,14 +229,17 @@ class MonitorController:
         """Flush and close the rotating logger without raising."""
         self._logger.close()
 
-    def _process_decoded_lines(self, lines: list[str]) -> None:
-        if not lines:
+    def _process_decoded_records(self, records: list[DecodedRecord]) -> None:
+        if not records:
             return
-        prev_state = self._state_machine.snapshot().state
-        for line in lines:
-            self._emit_line(line)
-            self._state_machine.interpret_output_line(line)
-        if self._state_machine.snapshot().state != prev_state:
+        prev_snapshot = self._state_machine.snapshot()
+        for record in records:
+            self._emit_line(record.text)
+            self._state_machine.interpret_output_line(
+                record.text,
+                truncated=record.truncated,
+            )
+        if self._state_machine.snapshot() != prev_snapshot:
             self._notify_state()
 
     def _emit_line(self, line: str) -> None:
