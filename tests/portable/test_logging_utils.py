@@ -67,8 +67,33 @@ class PrivateRotatingLoggerTests(unittest.TestCase):
             logger2.close()
 
             content = good_log.read_text(encoding="utf-8")
-            self.assertNotIn("refresh_token", content)
+            self.assertNotIn("secret123", content)
             self.assertIn("[REDACTED]", content)
+
+    def test_credential_value_redaction_and_hardlink_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            log_file = base / "state" / "cloudthrum.log"
+            logger = PrivateRotatingLogger(log_file)
+            self.assertTrue(logger.write_line("refresh_token=super_secret_abc"))
+            self.assertTrue(logger.write_line('{"access_token": "tok_xyz_123"}'))
+            self.assertTrue(logger.write_line("Authorization: Bearer my_bearer_999"))
+            self.assertTrue(logger.write_line("-----BEGIN RSA PRIVATE KEY-----"))
+            logger.close()
+
+            content = log_file.read_text(encoding="utf-8")
+            for secret in ("super_secret_abc", "tok_xyz_123", "my_bearer_999", "PRIVATE KEY"):
+                self.assertNotIn(secret, content)
+            self.assertIn("[SUPPRESSED SENSITIVE RECORD]", content)
+
+            # Hardlink log file must be rejected.
+            hardlinked = base / "state2" / "cloudthrum.log"
+            hardlinked.parent.mkdir(mode=0o700)
+            os.link(log_file, hardlinked)
+            logger2 = PrivateRotatingLogger(hardlinked)
+            self.assertFalse(logger2.write_line("should fail"))
+            self.assertIn("hardlinked", (logger2.last_error or "").lower())
+            logger2.close()
 
 
 if __name__ == "__main__":

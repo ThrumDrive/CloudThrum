@@ -1,4 +1,4 @@
-# G3-A-R1 Reversible Frozen-Revision Installation & Verification Guide
+# G3-A-R2 Reversible Frozen-Revision Installation & Verification Guide
 
 > [!WARNING]
 > **Do not install or launch the G3-A candidate against your operational OneDrive profile without explicit owner approval.**
@@ -6,55 +6,26 @@
 
 ## 1. Frozen-Revision Candidate Installation (User-Local & Reversible)
 
-Install from the **exact frozen git commit** into a separate versioned user-local directory (never pointing a launcher at a mutable git checkout):
+Use [scripts/install_g3a_candidate.py](../scripts/install_g3a_candidate.py) with **explicitly supplied** frozen commit and root tree hashes (verified before `git archive` is run). The installer:
+- Verifies both `--commit` and `--tree` against the repository before extracting `src`.
+- Refuses to overwrite any existing directory, launcher, desktop file, or symlink.
+- Writes `install-manifest.json` with SHA-256 hashes and current UID.
+- Sets an isolated `PYTHONPATH` pointing only to the extracted versioned `src/` directory (no inherited `PYTHONPATH` ambiguity).
 
 ```bash
-set -euo pipefail
-REPO_DIR="/path/to/cloudthrum"
-COMMIT_SHA="8d9fda2966c4c15e02f6d213050952b1a2a2d83a"
-VERSION_DIR="${HOME}/.local/share/cloudthrum/versions/g3-a-r1-${COMMIT_SHA:0:7}"
-LAUNCHER="${HOME}/.local/bin/cloudthrum-g3a-r1"
-DESKTOP_FILE="${HOME}/.local/share/applications/cloudthrum-g3a-r1.desktop"
-
-for target in "${VERSION_DIR}" "${LAUNCHER}" "${DESKTOP_FILE}"; do
-  if [ -e "${target}" ] || [ -L "${target}" ]; then
-    echo "Refusing to overwrite existing path: ${target}" >&2
-    exit 1
-  fi
-done
-
-mkdir -p "${VERSION_DIR}" "${HOME}/.local/bin" "${HOME}/.local/share/applications"
-git -C "${REPO_DIR}" archive --format=tar "${COMMIT_SHA}" src | tar -xf - -C "${VERSION_DIR}"
-
-cat > "${LAUNCHER}" << EOF
-#!/usr/bin/env bash
-set -euo pipefail
-export PYTHONPATH="${VERSION_DIR}/src\${PYTHONPATH:+:\${PYTHONPATH}}"
-exec python3 -m cloudthrum.app "\$@"
-EOF
-chmod 0755 "${LAUNCHER}"
-
-cat > "${DESKTOP_FILE}" << EOF
-[Desktop Entry]
-Type=Application
-Name=CloudThrum (G3-A-R1 Candidate)
-Comment=Graphical OneDrive monitor (G3-A-R1 frozen candidate)
-Exec=${LAUNCHER}
-Terminal=false
-Categories=Utility;Network;
-StartupNotify=true
-EOF
-chmod 0644 "${DESKTOP_FILE}"
+python3 scripts/install_g3a_candidate.py install \
+  --repo /path/to/cloudthrum \
+  --commit <FROZEN_COMMIT_SHA> \
+  --tree <FROZEN_ROOT_TREE_SHA>
 ```
 
-## 2. Rollback
+## 2. Manifest-Driven Rollback (No Wildcard Deletion)
 
-To completely remove the G3-A-R1 candidate installation without affecting G1–G2 or OneDrive configuration:
+Remove only the exact paths recorded in `install-manifest.json`:
 
 ```bash
-rm -f "${HOME}/.local/bin/cloudthrum-g3a-r1"
-rm -f "${HOME}/.local/share/applications/cloudthrum-g3a-r1.desktop"
-rm -rf "${HOME}/.local/share/cloudthrum/versions/g3-a-r1-"*
+python3 scripts/install_g3a_candidate.py uninstall \
+  --manifest ~/.local/share/cloudthrum/versions/g3-a-<short_commit>-<short_tree>/install-manifest.json
 ```
 
 ## 3. Apps Lab Native Verification Commands

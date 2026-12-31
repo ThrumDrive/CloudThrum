@@ -66,7 +66,7 @@ class StateAndControllerTests(unittest.TestCase):
         conf.mkdir(parents=True, exist_ok=True)
         sync_dir = tmp_dir / "OneDrive-Personal"
         (conf / "config").write_text(f'sync_dir = "{sync_dir}"\n', encoding="utf-8")
-        (conf / "sync_list").write_text("/Documents/*\n!*\n", encoding="utf-8")
+        (conf / "sync_list").write_text("/Googlebook-Sync-Test/\n!/*\n", encoding="utf-8")
 
         exe = tmp_dir / "onedrive"
         exe.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -258,6 +258,40 @@ class StateAndControllerTests(unittest.TestCase):
             self.assertFalse(ctrl.is_preflight_pending())
             self.assertIsNone(fake.started_with)
             self.assertEqual(ctrl.snapshot().state, MonitorState.STOPPED)
+            ctrl.close_logger()
+
+    def test_controller_redacts_secrets_before_history_ui_and_disk(self) -> None:
+        ui_lines: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, _ = self._make_controller(Path(tmp))
+            ctrl._on_line_logged = ui_lines.append
+            self.assertTrue(ctrl.preflight_and_start())
+            ctrl.on_backend_started(777)
+            ctrl.on_backend_output(b"refresh_token=super_secret_val\n")
+            ctrl.close_logger()
+
+            self.assertFalse(any("super_secret_val" in l for l in ctrl.history_lines()))
+            self.assertFalse(any("super_secret_val" in l for l in ui_lines))
+
+    def test_finish_async_preflight_does_not_reinvoke_inspector(self) -> None:
+        class _CountingInspector(_StubInspector):
+            def __init__(self) -> None:
+                super().__init__(ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear"))
+                self.calls = 0
+
+            def check_competing(self) -> ProcessCheckResult:
+                self.calls += 1
+                return super().check_competing()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            insp = _CountingInspector()
+            ctrl, fake = self._make_controller(Path(tmp), inspector=insp)
+            self.assertTrue(ctrl.begin_async_preflight())
+            self.assertTrue(
+                ctrl.finish_async_preflight(PreflightResult(ok=True, reason="ok"))
+            )
+            self.assertEqual(insp.calls, 0)
+            self.assertIsNotNone(fake.started_with)
             ctrl.close_logger()
 
 

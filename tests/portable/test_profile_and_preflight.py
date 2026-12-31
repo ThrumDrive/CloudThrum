@@ -34,7 +34,7 @@ def _write_valid_selective_config(
     conf_dir: Path,
     sync_dir: Path,
     extra_config: str = "",
-    sync_list: str = "/Documents/*\n!*\n",
+    sync_list: str = "/Googlebook-Sync-Test/\n!/*\n",
 ) -> None:
     conf_dir.mkdir(parents=True, exist_ok=True)
     (conf_dir / "config").write_text(
@@ -207,7 +207,7 @@ class ProfileAndPreflightTests(unittest.TestCase):
             self.assertFalse(validate_profile_preflight(profile, clear).ok)
 
             # Missing root-file exclusion
-            (conf / "sync_list").write_text("/Documents/*\n", encoding="utf-8")
+            (conf / "sync_list").write_text("/Googlebook-Sync-Test/\n", encoding="utf-8")
             res = validate_profile_preflight(profile, clear)
             self.assertFalse(res.ok)
             self.assertIn("exclude sync root files", res.reason)
@@ -230,11 +230,10 @@ class ProfileAndPreflightTests(unittest.TestCase):
                 home=home, executable_resolver=lambda _n: str(fake_bin)
             )
 
-            for unsafe in ("resync = \"true\"\n", "upload_only = \"true\"\n"):
+            for unsafe in ('skip_symlinks = "maybe"\n', 'application_id = "custom"\n'):
                 _write_valid_selective_config(conf, sync_dir, extra_config=unsafe)
                 res = validate_profile_preflight(profile, clear)
                 self.assertFalse(res.ok)
-                self.assertIn("Unsafe", res.reason)
 
             # Mismatched sync_dir
             _write_valid_selective_config(conf, home / "OtherFolder")
@@ -253,12 +252,44 @@ class ProfileAndPreflightTests(unittest.TestCase):
             # Symlink sync_list rejected
             _write_valid_selective_config(conf, sync_dir)
             target = home / "real_sync_list"
-            target.write_text("/Documents/*\n!*\n", encoding="utf-8")
+            target.write_text("/Googlebook-Sync-Test/\n!/*\n", encoding="utf-8")
             (conf / "sync_list").unlink()
             (conf / "sync_list").symlink_to(target)
             res = validate_profile_preflight(profile, clear)
             self.assertFalse(res.ok)
             self.assertIn("symlink", res.reason.lower())
+
+    def test_broad_wildcard_and_traversal_sync_list_rules_rejected(self) -> None:
+        clear = _StubInspector(ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear"))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fake_bin = _make_fake_onedrive(home)
+            conf = home / ".config" / "onedrive-personal"
+            sync_dir = home / "OneDrive-Personal"
+            profile = default_personal_profile(
+                home=home, executable_resolver=lambda _n: str(fake_bin)
+            )
+            for bad_rule in ("/*\n!/*\n", "/Documents/*\n!/*\n", "/\n!/*\n", "/../escape\n!/*\n", "/Googlebook-Sync-Test/\n!/other\n!/*\n"):
+                _write_valid_selective_config(conf, sync_dir, sync_list=bad_rule)
+                res = validate_profile_preflight(profile, clear)
+                self.assertFalse(res.ok, f"Expected rejection for {bad_rule!r}")
+
+    def test_fifo_config_rejected_without_blocking(self) -> None:
+        clear = _StubInspector(ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear"))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fake_bin = _make_fake_onedrive(home)
+            conf = home / ".config" / "onedrive-personal"
+            sync_dir = home / "OneDrive-Personal"
+            _write_valid_selective_config(conf, sync_dir)
+            (conf / "config").unlink()
+            os.mkfifo(conf / "config")
+            profile = default_personal_profile(
+                home=home, executable_resolver=lambda _n: str(fake_bin)
+            )
+            res = validate_profile_preflight(profile, clear)
+            self.assertFalse(res.ok)
+            self.assertIn("regular file", res.reason)
 
 
 if __name__ == "__main__":

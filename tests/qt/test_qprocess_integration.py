@@ -44,7 +44,7 @@ class QProcessIntegrationTests(unittest.TestCase):
         conf.mkdir(parents=True, exist_ok=True)
         sync_dir = home / "OneDrive-Personal"
         (conf / "config").write_text(f'sync_dir = "{sync_dir}"\n', encoding="utf-8")
-        (conf / "sync_list").write_text("/Documents/*\n!*\n", encoding="utf-8")
+        (conf / "sync_list").write_text("/Googlebook-Sync-Test/\n!/*\n", encoding="utf-8")
 
         profile = default_personal_profile(
             home=home,

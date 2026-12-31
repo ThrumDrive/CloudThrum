@@ -84,6 +84,11 @@ class InstanceLockTests(unittest.TestCase):
             with self.assertRaises(LockAcquisitionError):
                 InstanceLock(fifo_lock).acquire()
 
+            hardlink_lock = base / "state" / "hardlink.lock"
+            os.link(target, hardlink_lock)
+            with self.assertRaises(LockAcquisitionError):
+                InstanceLock(hardlink_lock).acquire()
+
 
 if __name__ == "__main__":
     unittest.main()

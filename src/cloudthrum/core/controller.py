@@ -7,7 +7,7 @@ from typing import Protocol
 
 from cloudthrum.core.decoding import DecodedRecord, IncrementalLineDecoder
 from cloudthrum.core.history import BoundedLineBuffer
-from cloudthrum.core.logging_utils import PrivateRotatingLogger
+from cloudthrum.core.logging_utils import PrivateRotatingLogger, sanitize_log_line
 from cloudthrum.core.process_check import ProcessInspector
 from cloudthrum.core.profile import PreflightResult, ProfileConfig, validate_profile_preflight
 from cloudthrum.core.state import ExitKind, MonitorState, StateSnapshot, SyncStateMachine
@@ -123,14 +123,6 @@ class MonitorController:
             self._notify_state()
             return False
 
-        # Final synchronous competing-process check immediately before launch.
-        final_check = self._inspector.check_competing()
-        if not final_check.is_clear:
-            self._state_machine.on_start_failed(final_check.message)
-            self._emit_line(final_check.message)
-            self._notify_state()
-            return False
-
         return self._launch_backend()
 
     def preflight_and_start(self) -> bool:
@@ -243,11 +235,11 @@ class MonitorController:
             self._notify_state()
 
     def _emit_line(self, line: str) -> None:
-        clean = line.rstrip("\r\n")
-        self._history.append(clean)
-        self._logger.write_line(clean)
+        sanitized = sanitize_log_line(line.rstrip("\r\n"))
+        self._history.append(sanitized)
+        self._logger.write_line(sanitized)
         if self._on_line_logged is not None:
-            self._on_line_logged(clean)
+            self._on_line_logged(sanitized)
 
     def _handle_log_error(self, message: str) -> None:
         self._history.append(message)

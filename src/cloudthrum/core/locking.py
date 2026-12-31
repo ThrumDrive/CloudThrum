@@ -1,4 +1,4 @@
-"""Private per-user advisory instance locking with symlink and ownership checks."""
+"""Private per-user advisory instance locking with symlink, hardlink, and UID checks."""
 
 from __future__ import annotations
 
@@ -52,11 +52,7 @@ class InstanceLock:
         return self._fd is not None
 
     def acquire(self) -> bool:
-        """Attempt non-blocking exclusive advisory lock acquisition.
-
-        Returns True if acquired, False if another CloudThrum instance holds it.
-        Raises LockAcquisitionError on symlink, ownership, or filesystem failures.
-        """
+        """Attempt non-blocking exclusive advisory lock acquisition."""
         if self._fd is not None:
             return True
 
@@ -67,10 +63,22 @@ class InstanceLock:
                 f"Unable to prepare lock directory {self.lock_file.parent}: {exc}"
             ) from exc
 
-        if self.lock_file.is_symlink():
+        try:
+            lst = os.lstat(self.lock_file)
+            if stat.S_ISLNK(lst.st_mode):
+                raise LockAcquisitionError(f"Refusing symlink lock file: {self.lock_file}")
+            if not stat.S_ISREG(lst.st_mode):
+                raise LockAcquisitionError(
+                    f"Lock file is not a regular file: {self.lock_file}"
+                )
+        except FileNotFoundError:
+            pass
+        except LockAcquisitionError:
+            raise
+        except OSError as exc:
             raise LockAcquisitionError(
-                f"Refusing symlink lock file: {self.lock_file}"
-            )
+                f"Unable to stat lock file {self.lock_file}: {exc}"
+            ) from exc
 
         flags = os.O_CREAT | os.O_RDWR
         if hasattr(os, "O_NOFOLLOW"):
@@ -84,11 +92,15 @@ class InstanceLock:
                 raise LockAcquisitionError(
                     f"Lock file is not a regular file: {self.lock_file}"
                 )
+            if st.st_nlink > 1:
+                raise LockAcquisitionError(
+                    f"Refusing hardlinked lock file: {self.lock_file}"
+                )
             if hasattr(os, "getuid") and st.st_uid != os.getuid():
                 raise LockAcquisitionError(
                     f"Lock file has unsafe ownership (uid {st.st_uid}): {self.lock_file}"
                 )
-            os.chmod(self.lock_file, 0o600)
+            os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except LockAcquisitionError:
             if fd is not None:
@@ -107,7 +119,6 @@ class InstanceLock:
             os.ftruncate(fd, 0)
             os.write(fd, f"{os.getpid()}\n".encode("ascii"))
         except OSError:
-            # Advisory metadata write failure does not invalidate the flock.
             pass
 
         self._fd = fd

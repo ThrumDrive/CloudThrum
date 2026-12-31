@@ -54,7 +54,7 @@ def _prepare_selective_home(home: Path, exe: Path):
     conf.mkdir(parents=True, exist_ok=True)
     sync_dir = home / "OneDrive-Personal"
     (conf / "config").write_text(f'sync_dir = "{sync_dir}"\n', encoding="utf-8")
-    (conf / "sync_list").write_text("/Documents/*\n!*\n", encoding="utf-8")
+    (conf / "sync_list").write_text("/Googlebook-Sync-Test/\n!/*\n", encoding="utf-8")
     return default_personal_profile(
         home=home,
         executable_resolver=lambda _n: str(exe),
@@ -193,6 +193,49 @@ class WindowLifecycleTests(unittest.TestCase):
             self.assertFalse(ctrl.is_running())
             self.assertEqual(ctrl.snapshot().state, MonitorState.STOPPED)
             window.close()
+            self.assertFalse(lock.is_acquired)
+
+    def test_direct_quit_request_defers_exit_until_child_stops(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            exe = write_fake_onedrive(home, mode="delayed_shutdown")
+            profile = _prepare_selective_home(home, exe)
+            lock = InstanceLock(profile.lock_file)
+            self.assertTrue(lock.acquire())
+
+            backend = QtBackendProcess()
+            win_holder: list[CloudThrumWindow] = []
+            ctrl = MonitorController(
+                profile=profile,
+                process_inspector=_ClearInspector(),
+                backend=backend,
+                on_state_changed=lambda s: (
+                    win_holder[0].apply_state(s) if win_holder else None
+                ),
+            )
+            backend.bind_callbacks(
+                on_started=ctrl.on_backend_started,
+                on_output=ctrl.on_backend_output,
+                on_finished=ctrl.on_backend_finished,
+                on_error=ctrl.on_backend_error,
+            )
+            window = CloudThrumWindow(ctrl, instance_lock=lock, auto_start=True)
+            win_holder.append(window)
+            window.show()
+
+            self.assertTrue(
+                _pump_until(
+                    self._app,
+                    lambda: ctrl.snapshot().state == MonitorState.SYNCED,
+                )
+            )
+            with patch.object(window, "confirm_stop_on_close", return_value=True):
+                window.request_quit()
+                self.assertTrue(window.isVisible())
+                self.assertTrue(lock.is_acquired)
+
+            self.assertTrue(_pump_until(self._app, lambda: not window.isVisible()))
+            self.assertEqual(ctrl.snapshot().state, MonitorState.STOPPED)
             self.assertFalse(lock.is_acquired)
 
 

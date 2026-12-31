@@ -25,6 +25,7 @@ def build_application(
     qt_args = argv if argv is not None else sys.argv
     app = QApplication(qt_args)
     app.setApplicationName("CloudThrum")
+    app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(WARM_NEUTRAL_STYLESHEET)
 
     active_profile = profile if profile is not None else default_personal_profile()
@@ -74,8 +75,7 @@ def build_application(
     window_holder.append(window)
 
     def _on_about_to_quit() -> None:
-        if controller.is_running():
-            controller.request_stop()
+        # aboutToQuit cannot defer event loop exit; only perform final cleanup if idle.
         controller.close_logger()
         if controller.can_close_immediately():
             lock.release()

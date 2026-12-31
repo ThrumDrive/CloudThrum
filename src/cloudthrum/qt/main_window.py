@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from PyQt6.QtCore import QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -215,6 +216,12 @@ class CloudThrumWindow(QWidget):
         )
         return answer == QMessageBox.StandardButton.Yes
 
+    def request_quit(self) -> None:
+        """Route controllable quit requests through async stop/close coordination."""
+        if self._closed:
+            return
+        self.close()
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Cancel pending autostart, stop backend asynchronously, retain lock until stopped."""
         if self._autostart_timer.isActive():
@@ -245,3 +252,6 @@ class CloudThrumWindow(QWidget):
         if self._instance_lock is not None:
             self._instance_lock.release()
         event.accept()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
