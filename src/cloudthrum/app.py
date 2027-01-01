@@ -10,6 +10,26 @@ from cloudthrum.core.process_check import PgrepProcessInspector
 from cloudthrum.core.profile import ProfileConfig, default_personal_profile
 
 
+def configure_application_metadata(app) -> None:
+    """Set CloudThrum-owned Qt application metadata consistently."""
+    app.setApplicationName("CloudThrum")
+    app.setApplicationDisplayName("CloudThrum")
+    app.setOrganizationName("ThrumDrive")
+    app.setDesktopFileName("cloudthrum")
+
+
+def build_duplicate_instance_dialog(parent=None):
+    """Build the branded duplicate-instance warning dialog."""
+    from PyQt6.QtWidgets import QMessageBox
+
+    dialog = QMessageBox(parent)
+    dialog.setIcon(QMessageBox.Icon.Warning)
+    dialog.setWindowTitle("CloudThrum — Already Running")
+    dialog.setText("Another CloudThrum instance is already active for this user.")
+    dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+    return dialog
+
+
 def build_application(
     argv: list[str] | None = None,
     profile: ProfileConfig | None = None,
@@ -24,7 +44,7 @@ def build_application(
 
     qt_args = argv if argv is not None else sys.argv
     app = QApplication(qt_args)
-    app.setApplicationName("CloudThrum")
+    configure_application_metadata(app)
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(WARM_NEUTRAL_STYLESHEET)
 
@@ -38,11 +58,7 @@ def build_application(
         return app, None, lock, 1
 
     if not acquired:
-        QMessageBox.warning(
-            None,
-            "CloudThrum already running",
-            "Another CloudThrum instance is already active for this user.",
-        )
+        build_duplicate_instance_dialog().exec()
         return app, None, lock, 1
 
     backend = QtBackendProcess()

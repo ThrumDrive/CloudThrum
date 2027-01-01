@@ -14,6 +14,10 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QApplication
 
+from cloudthrum.app import (
+    build_duplicate_instance_dialog,
+    configure_application_metadata,
+)
 from cloudthrum.core.controller import MonitorController
 from cloudthrum.core.locking import InstanceLock
 from cloudthrum.core.process_check import ProcessCheckResult, ProcessCheckStatus
@@ -245,6 +249,71 @@ class WindowLifecycleTests(unittest.TestCase):
             self.assertTrue(_pump_until(self._app, lambda: not window.isVisible()))
             self.assertEqual(ctrl.snapshot().state, MonitorState.STOPPED)
             self.assertFalse(lock.is_acquired)
+
+    def test_microsoft_onedrive_completion_updates_last_sync_label(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            exe = write_fake_onedrive(home, mode="normal")
+            profile = _prepare_selective_home(home, exe)
+            backend = QtBackendProcess()
+            win_holder: list[CloudThrumWindow] = []
+            ctrl = MonitorController(
+                profile=profile,
+                process_inspector=_ClearInspector(),
+                backend=backend,
+                on_state_changed=lambda s: (
+                    win_holder[0].apply_state(s) if win_holder else None
+                ),
+            )
+            window = CloudThrumWindow(ctrl, auto_start=False)
+            win_holder.append(window)
+            self.assertIn("Not yet observed", window.last_sync_label.text())
+
+            ctrl.preflight_and_start()
+            ctrl.on_backend_started(999)
+            ctrl.on_backend_output(b"Sync with Microsoft OneDrive is complete\n")
+            self._app.processEvents()
+
+            self.assertEqual(ctrl.snapshot().state, MonitorState.SYNCED)
+            self.assertNotIn("Not yet observed", window.last_sync_label.text())
+            window.close()
+
+    def test_application_metadata_and_duplicate_dialog_branding(self) -> None:
+        configure_application_metadata(self._app)
+        self.assertEqual(self._app.applicationName(), "CloudThrum")
+        self.assertEqual(self._app.applicationDisplayName(), "CloudThrum")
+        self.assertEqual(self._app.desktopFileName(), "cloudthrum")
+
+        dialog = build_duplicate_instance_dialog()
+        self.assertIn("CloudThrum", dialog.windowTitle())
+        self.assertNotIn("OneDrive Manager", dialog.windowTitle())
+        self.assertIn("CloudThrum", dialog.text())
+
+    def test_constrained_window_geometry_preserves_usable_controls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            exe = write_fake_onedrive(home, mode="normal")
+            profile = _prepare_selective_home(home, exe)
+            ctrl = MonitorController(
+                profile=profile,
+                process_inspector=_ClearInspector(),
+                backend=QtBackendProcess(),
+            )
+            window = CloudThrumWindow(ctrl, auto_start=False)
+            window.show()
+            window.resize(420, 320)
+            self._app.processEvents()
+
+            self.assertGreater(window.status_label.height(), 16)
+            self.assertGreater(window.start_button.height(), 16)
+            self.assertGreater(window.stop_button.height(), 16)
+            self.assertGreaterEqual(window.output.height(), 96)
+
+            window.resize(800, 600)
+            self._app.processEvents()
+            expanded_log_height = window.output.height()
+            self.assertGreater(expanded_log_height, 150)
+            window.close()
 
 
 if __name__ == "__main__":

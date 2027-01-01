@@ -294,6 +294,39 @@ class StateAndControllerTests(unittest.TestCase):
             self.assertIsNotNone(fake.started_with)
             ctrl.close_logger()
 
+    def test_microsoft_onedrive_completion_updates_initial_and_subsequent_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, _ = self._make_controller(Path(tmp))
+            self.assertTrue(ctrl.preflight_and_start())
+            ctrl.on_backend_started(888)
+
+            # Individual file transfer or WebSocket-like lines must NOT establish SYNCED.
+            ctrl.on_backend_output(b"Downloading file report.pdf\n")
+            ctrl.on_backend_output(b"WebSocket notification received\n")
+            self.assertNotEqual(ctrl.snapshot().state, MonitorState.SYNCED)
+            self.assertIsNone(ctrl.snapshot().last_successful_sync_at)
+
+            # Misleading/embedded completion must NOT establish SYNCED.
+            ctrl.on_backend_output(b"Note: Sync with Microsoft OneDrive is complete\n")
+            self.assertIsNone(ctrl.snapshot().last_successful_sync_at)
+
+            # Actual v2.5.12 completion establishes SYNCED and timestamp.
+            ctrl.on_backend_output(b"Sync with Microsoft OneDrive is complete\n")
+            self.assertEqual(ctrl.snapshot().state, MonitorState.SYNCED)
+            ts1 = ctrl.snapshot().last_successful_sync_at
+            self.assertIsNotNone(ts1)
+
+            # Subsequent reconciliation and completion updates timestamp.
+            ctrl.on_backend_output(b"Syncing changes from OneDrive...\n")
+            self.assertEqual(ctrl.snapshot().state, MonitorState.RECONCILING)
+            ctrl.on_backend_output(b"Sync with Microsoft OneDrive is complete\n")
+            self.assertEqual(ctrl.snapshot().state, MonitorState.SYNCED)
+            ts2 = ctrl.snapshot().last_successful_sync_at
+            self.assertIsNotNone(ts2)
+            assert ts1 is not None and ts2 is not None
+            self.assertGreaterEqual(ts2, ts1)
+            ctrl.close_logger()
+
 
 if __name__ == "__main__":
     unittest.main()

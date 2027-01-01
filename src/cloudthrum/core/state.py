@@ -79,7 +79,9 @@ _RECONCILIATION_RE = re.compile(
 )
 
 _SYNCED_RE = re.compile(
-    r"^(?:Sync with OneDrive is complete|Synchronization complete|Initial sync complete)$"
+    r"^(?:Sync with (?:Microsoft )?OneDrive is complete\.?|"
+    r"Synchronization complete\.?|"
+    r"Initial sync complete\.?)$"
 )
 
 _ERROR_RE = re.compile(

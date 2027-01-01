@@ -29,7 +29,7 @@ The G3-A increment replaces the single-file G1–G2 prototype (`qualification/g1
 ### 2.3 Anchored Subprocess Output & State Machine (`controller.py`, `state.py`)
 
 - `QtBackendProcess` invokes `QProcess` with explicit `argv` (`["--confdir=<path>", "--monitor"]`) and no shell.
-- `SyncStateMachine` uses anchored OneDrive `2.5.12` patterns and distinguishes `STOPPED`, `STARTING`, `BACKEND_RUNNING`, `MONITORING_INITIALIZED`, `INITIAL_RECONCILIATION`, `RECONCILING`, `SYNCED`, `DEGRADED`, `STOPPING`, and `FAILED`.
+- `SyncStateMachine` uses anchored OneDrive `2.5.12` patterns (including `Sync with Microsoft OneDrive is complete`) and distinguishes `STOPPED`, `STARTING`, `BACKEND_RUNNING`, `MONITORING_INITIALIZED`, `INITIAL_RECONCILIATION`, `RECONCILING`, `SYNCED`, `DEGRADED`, `STOPPING`, and `FAILED`.
 - Unknown, negative, or truncated output never establishes `SYNCED`. Process running (`BACKEND_RUNNING`) is never equated with cloud consistency (`SYNCED`).
 - `MonitorController` notifies observers whenever any `StateSnapshot` field changes.
 
@@ -39,8 +39,10 @@ The G3-A increment replaces the single-file G1–G2 prototype (`qualification/g1
 - `MonitorController._emit_line()` sanitizes records via `sanitize_log_line()` **before** any sink (history buffer, UI, or rotating file logger), redacting credential values (`key=value`, JSON fields, `Bearer`/`Basic` tokens) and suppressing PEM/JWT-like records. This redaction is best-effort and not claimed exhaustive against arbitrary unknown formats.
 - `PrivateRotatingLogger` rejects symlinks, hardlinks, non-regular files, and unsafe UID ownership, enforces `os.fchmod(fd, 0o600)`, bounds rotated files, and surfaces `emit`/rotation errors truthfully.
 
-### 2.5 Controllable Quit & Asynchronous Shutdown (`main_window.py`, `app.py`)
+### 2.5 Responsive Layout, Branding & Controllable Quit (`main_window.py`, `app.py`)
 
+- `CloudThrumWindow` wraps its layout in a `QScrollArea` with `QSizePolicy.Minimum` on essential labels/status/buttons/footer and a minimum readable height on `QPlainTextEdit`, preventing vertical collapse on restored or constrained windows without forcing maximization or hardcoding device screen dimensions.
+- `configure_application_metadata()` sets CloudThrum-owned Qt metadata (`applicationName`, `applicationDisplayName`, `organizationName`, `desktopFileName="cloudthrum"`) and explicit `CloudThrum` dialog titles; host window decoration fallback remains controlled by the desktop compositor.
 - `app.setQuitOnLastWindowClosed(False)` keeps the Qt event loop alive while `CloudThrumWindow` coordinates asynchronous shutdown (`request_quit()` / `closeEvent()`).
 - Pending autostart `QTimer` is cancelled before accepted close, post-close UI callbacks are guarded (`_closed`), and `InstanceLock` is retained until the owned process has stopped and the window/application exits.
 - Uncontrollable host/OS termination (e.g. `SIGKILL` or desktop session force-kill) cannot be deferred by any user-space Qt application. No automatic forced `kill()` is issued.

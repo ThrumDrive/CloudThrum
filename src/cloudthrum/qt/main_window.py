@@ -1,4 +1,4 @@
-"""Main CloudThrum PyQt6 window with non-blocking preflight and async shutdown."""
+"""Main CloudThrum PyQt6 window with responsive layout, off-thread preflight, and async shutdown."""
 
 from __future__ import annotations
 
@@ -8,11 +8,14 @@ from PyQt6.QtCore import QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QApplication,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -50,43 +53,66 @@ class CloudThrumWindow(QWidget):
         self._preflight_done.connect(self._handle_preflight_done)
 
         self.setWindowTitle("CloudThrum")
-        self.setMinimumSize(460, 360)
-        self.resize(660, 480)
+        self.setMinimumSize(420, 320)
+        self.resize(660, 520)
 
-        layout = QVBoxLayout(self)
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        self.scroll_area = QScrollArea(self)
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        outer_layout.addWidget(self.scroll_area)
+
+        content = QWidget(self.scroll_area)
+        layout = QVBoxLayout(content)
         layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
 
         heading = QLabel("CloudThrum")
         heading.setObjectName("heading")
+        heading.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         layout.addWidget(heading)
 
         subtitle = QLabel(controller.profile.display_name)
         subtitle.setObjectName("subtitle")
         subtitle.setWordWrap(True)
+        subtitle.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         layout.addWidget(subtitle)
 
         self.status_label = QLabel(MonitorState.STOPPED.label)
         self.status_label.setObjectName("status")
         self.status_label.setAccessibleName("Synchronization status")
         self.status_label.setWordWrap(True)
+        self.status_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
+        )
         layout.addWidget(self.status_label)
 
         self.last_sync_label = QLabel("Last observed successful sync: Not yet observed")
         self.last_sync_label.setObjectName("subtitle")
         self.last_sync_label.setWordWrap(True)
+        self.last_sync_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
+        )
         layout.addWidget(self.last_sync_label)
 
         location = QLabel(f"Sync folder: {controller.profile.sync_dir}")
         location.setWordWrap(True)
+        location.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         layout.addWidget(location)
 
         buttons = QHBoxLayout()
+        buttons.setSpacing(10)
 
         self.start_button = QPushButton("Start monitoring")
         self.start_button.setAccessibleName("Start monitoring")
         self.start_button.setAccessibleDescription(
             "Run preflight checks and start OneDrive background monitoring."
+        )
+        self.start_button.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
         self.start_button.clicked.connect(self.start_monitoring)
         buttons.addWidget(self.start_button)
@@ -96,6 +122,9 @@ class CloudThrumWindow(QWidget):
         self.stop_button.setAccessibleDescription(
             "Gracefully stop the owned OneDrive monitoring process."
         )
+        self.stop_button.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self.stop_monitoring)
         buttons.addWidget(self.stop_button)
@@ -103,12 +132,20 @@ class CloudThrumWindow(QWidget):
         layout.addLayout(buttons)
 
         activity_label = QLabel("Synchronization activity")
+        activity_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
+        )
         layout.addWidget(activity_label)
 
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setAccessibleName("Synchronization activity log")
         self.output.document().setMaximumBlockCount(1000)
+        min_log_height = max(96, self.fontMetrics().lineSpacing() * 5)
+        self.output.setMinimumHeight(min_log_height)
+        self.output.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
         layout.addWidget(self.output, 1)
 
         footer = QLabel(
@@ -117,7 +154,10 @@ class CloudThrumWindow(QWidget):
         )
         footer.setWordWrap(True)
         footer.setObjectName("subtitle")
+        footer.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         layout.addWidget(footer)
+
+        self.scroll_area.setWidget(content)
 
         self._autostart_timer = QTimer(self)
         self._autostart_timer.setSingleShot(True)
@@ -209,7 +249,7 @@ class CloudThrumWindow(QWidget):
         """Prompt user before stopping active synchronization on window close."""
         answer = QMessageBox.question(
             self,
-            "Stop synchronization?",
+            "CloudThrum — Stop synchronization?",
             "Closing CloudThrum will stop background synchronization. Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
