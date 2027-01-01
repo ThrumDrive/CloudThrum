@@ -51,7 +51,7 @@ Exact requirements:
 - **Credential store file:** `graph-discovery-auth.json` inside `<state_dir>` (with `0o700` directory and `0o600` file permissions, `lstat`/`fstat` verification, `O_NOFOLLOW | O_NONBLOCK`, bounded reads, and strict schema/scope/timezone-aware-expiry validation).
 - **Main-window entry button:** **Manage folders...**
 - **Folder-dialog controls:** **Connect Microsoft account**, **Cancel sign-in**, **Disconnect**, **Refresh**, **Cancel**, **Discard changes**, **Apply changes** (disabled), **Close**.
-- **Isolated read-only launch:** `PYTHONPATH=src python3 -m cloudthrum --read-only-qualification` opens `SelectiveSyncDialog` directly against a private temporary `state_dir` (`cloudthrum-c5-qual-*`, deleted on exit) and reads existing `sync_list` rules read-only without starting `MonitorController`, acquiring the operational profile lock, touching OneDrive's SQLite database, or stopping an already-running CloudThrum monitor.
+- **Supported launch entry points:** `PYTHONPATH=src python3 -m cloudthrum` (package-level) and `PYTHONPATH=src python3 -m cloudthrum.app` (module-level) support `--help`, `--loopback-probe`, and `--read-only-qualification [--config-dir <path>]`.
 - **Operational recovery restriction:** Both `apply_plan()`, `recover_interrupted_transaction()` (when `operational_mutations_enabled=False`), and `resolve_verified_recovery()` remain disabled until independent backend identity binding and resync verification are qualified.
 - **Local disconnect vs. consent revocation:** Clicking **Disconnect** deletes local `graph-discovery-auth.json` credentials and clears discovered account/folder state in the UI. To revoke previously granted consent server-side, visit `https://account.live.com/consent/Manage`.
 
