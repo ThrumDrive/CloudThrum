@@ -28,7 +28,7 @@ Rollback requires `--repo` and validates:
 - No unexpected directories, special files, symlinks, or unverified bytecode inside `version_dir`.
 - Every removal target before the first `unlink()`.
 
-`install-manifest.json` is unlinked only after all installed files, verified `src/**/__pycache__/*.pyc` bytecode, and subdirectories under `version_dir` are removed. Before unlinking `install-manifest.json` and calling `rmdir(version_dir)`, a bounded recovery receipt (`.<tag>.recovery-receipt.json`) is written in `versions/` and removed only after `rmdir(version_dir)` succeeds, so even an interrupted final `rmdir` can be safely resumed by re-running `uninstall`:
+`install-manifest.json` is unlinked only after all installed files, verified `src/**/__pycache__/*.pyc` bytecode, and subdirectories under `version_dir` are removed. Before unlinking `install-manifest.json` and calling `rmdir(version_dir)`, a bounded recovery receipt (`.<tag>.recovery-receipt.json`) is created exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0o600`) in `versions/` and removed only after `rmdir(version_dir)` succeeds. Existing receipts are never overwritten, and recovery requires an explicit `--home` root, `--repo` Git identity reconciliation, and absence of remaining launcher/desktop/directory artifacts:
 
 ```bash
 python3 scripts/install_g3a_candidate.py uninstall \

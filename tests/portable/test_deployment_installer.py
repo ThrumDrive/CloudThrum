@@ -401,6 +401,80 @@ class FrozenInstallerTests(unittest.TestCase):
             self.assertFalse(vdir.exists())
             self.assertFalse(receipt.exists())
 
+    def test_receipt_safety_blocks_overwrite_hardlink_fifo_bad_identity_and_remaining_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            home = base / "home"
+            home.mkdir()
+            commit, tree = self._init_temp_repo(repo)
+
+            # 1. Explicit home-root enforcement (default Path.home() rejects temp_home manifest).
+            manifest_path = _INSTALLER.install_frozen_candidate(repo, commit, tree, home)
+            vdir = Path(json.loads(manifest_path.read_text("utf-8"))["version_dir"])
+            receipt = _INSTALLER._receipt_path_for(vdir.resolve())
+            if home.resolve() != Path.home().resolve():
+                with self.assertRaises(_INSTALLER.InstallError):
+                    _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo)
+                self.assertTrue(manifest_path.is_file())
+
+            # 2. Pre-existing receipt must never be blindly overwritten.
+            receipt.write_text("existing-receipt", encoding="utf-8")
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=home)
+            self.assertEqual(receipt.read_text("utf-8"), "existing-receipt")
+            self.assertTrue(manifest_path.is_file())
+            receipt.unlink()
+
+            # Simulate interrupted final rmdir so receipt exists for recovery tests.
+            real_rmdir = Path.rmdir
+
+            def _fail_final_rmdir(self_path: Path) -> None:
+                if self_path.resolve() == vdir.resolve():
+                    raise OSError("simulated final rmdir EBUSY")
+                real_rmdir(self_path)
+
+            with patch.object(Path, "rmdir", _fail_final_rmdir):
+                with self.assertRaises(_INSTALLER.InstallError):
+                    _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=home)
+
+            valid_receipt_text = receipt.read_text("utf-8")
+
+            # 3. Hardlinked receipt must be rejected.
+            hardlink_alias = base / "receipt.alias"
+            os.link(receipt, hardlink_alias)
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=home)
+            hardlink_alias.unlink()
+            self.assertTrue(vdir.is_dir())
+
+            # 4. Nonregular (FIFO) receipt must be rejected.
+            receipt.unlink()
+            os.mkfifo(receipt)
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=home)
+            receipt.unlink()
+
+            # 5. Foreign/invalid Git identity in receipt must be rejected.
+            bad_receipt = json.loads(valid_receipt_text)
+            bad_receipt["commit"] = "0" * 40
+            receipt.write_text(json.dumps(bad_receipt), encoding="utf-8")
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=home)
+
+            # 6. Remaining launcher artifact must block receipt recovery.
+            receipt.write_text(valid_receipt_text, encoding="utf-8")
+            _, _, expected_launcher, _ = _INSTALLER._derive_install_paths(home, commit, tree)
+            expected_launcher.write_text("stray", encoding="utf-8")
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=home)
+            expected_launcher.unlink()
+
+            # 7. Clean recovery succeeds once artifacts are gone.
+            _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=home)
+            self.assertFalse(vdir.exists())
+            self.assertFalse(receipt.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

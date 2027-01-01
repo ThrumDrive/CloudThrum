@@ -18,6 +18,7 @@ _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TAG_RE = re.compile(r"^g3-a-[0-9a-f]{7}-[0-9a-f]{7}$")
 _PYC_RE = re.compile(r"^(.+)\.cpython-\d+(?:-pytest-[^./]+)?\.pyc$")
+_MAX_METADATA_BYTES = 256 * 1024
 
 R4_COMMIT = "d00594bb27bf85acf37f8d8d41f0f6beaf1da5b8"
 R4_TREE = "a6f4ebd944e9da20f54a47326c39a73c3b2386b4"
@@ -74,20 +75,97 @@ def _validate_no_symlink_ancestors(target: Path, home: Path) -> None:
 
 
 def _ensure_not_exists(path: Path) -> None:
-    if path.exists() or path.is_symlink():
-        raise InstallError(f"Refusing to overwrite existing path: {path}")
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    raise InstallError(f"Refusing to overwrite existing path: {path}")
 
 
 def _validate_owned_regular_file(path: Path, label: str) -> None:
-    if path.is_symlink():
+    """Complementary lstat+fstat validation rejecting symlinks, hardlinks, and special files."""
+    try:
+        pre = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise InstallError(f"Expected regular {label} does not exist: {path}") from exc
+
+    if stat.S_ISLNK(pre.st_mode):
         raise InstallError(f"Refusing symlink {label}: {path}")
-    if not path.is_file():
-        raise InstallError(f"Expected regular {label} does not exist: {path}")
-    st = os.lstat(path)
-    if not stat.S_ISREG(st.st_mode):
+    if not stat.S_ISREG(pre.st_mode):
         raise InstallError(f"{label} is not a regular file: {path}")
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+    if pre.st_nlink != 1:
+        raise InstallError(f"Refusing hardlinked {label} (nlink={pre.st_nlink}): {path}")
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    if uid is not None and pre.st_uid != uid:
         raise InstallError(f"{label} UID does not match current user: {path}")
+
+
+def _read_owned_regular_json(path: Path, label: str) -> dict:
+    """Safely open and parse a bounded JSON metadata file using lstat+fstat."""
+    _validate_owned_regular_file(path, label)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        pst = os.lstat(path)
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+            raise InstallError(f"Unsafe descriptor for {label}: {path}")
+        if uid is not None and fst.st_uid != uid:
+            raise InstallError(f"Unsafe UID on {label}: {path}")
+        if (pst.st_dev, pst.st_ino) != (fst.st_dev, fst.st_ino):
+            raise InstallError(f"{label} pathname was replaced after open: {path}")
+        if fst.st_size > _MAX_METADATA_BYTES:
+            raise InstallError(f"{label} exceeds maximum metadata size: {path}")
+        raw = os.read(fd, _MAX_METADATA_BYTES + 1)
+        if len(raw) > _MAX_METADATA_BYTES:
+            raise InstallError(f"{label} exceeds maximum metadata size: {path}")
+    finally:
+        os.close(fd)
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InstallError(f"Malformed {label} {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise InstallError(f"{label} root must be a JSON object.")
+    return parsed
+
+
+def _write_exclusive_receipt(receipt_path: Path, payload: dict) -> None:
+    """Atomically create a new 0o600 recovery receipt with O_CREAT|O_EXCL."""
+    _ensure_not_exists(receipt_path)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(receipt_path, flags, 0o600)
+    try:
+        fst = os.fstat(fd)
+        pst = os.lstat(receipt_path)
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+            raise InstallError(f"Unsafe recovery receipt created: {receipt_path}")
+        if uid is not None and fst.st_uid != uid:
+            raise InstallError(f"Unsafe UID on recovery receipt: {receipt_path}")
+        if (pst.st_dev, pst.st_ino) != (fst.st_dev, fst.st_ino):
+            raise InstallError(f"Recovery receipt replaced after create: {receipt_path}")
+        os.fchmod(fd, 0o600)
+        data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+        written = 0
+        while written < len(data):
+            written += os.write(fd, data[written:])
+    except Exception:
+        os.close(fd)
+        try:
+            receipt_path.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
 
 
 def _derive_install_paths(home: Path, commit: str, tree: str) -> tuple[str, Path, Path, Path]:
@@ -234,16 +312,6 @@ def install_frozen_candidate(
     return manifest_path
 
 
-def _infer_home_from_manifest(manifest_path: Path) -> Path:
-    resolved = manifest_path.resolve()
-    try:
-        return resolved.parents[5]
-    except IndexError as exc:
-        raise InstallError(
-            f"Manifest path is not inside expected versions directory: {manifest_path}"
-        ) from exc
-
-
 def _collect_verified_targets_and_bytecode(
     version_dir_resolved: Path,
     manifest_path: Path,
@@ -330,7 +398,10 @@ def _execute_manifest_last_removal(
     tree: str,
     tag: str,
 ) -> None:
-    """Remove files/subdirs first; write recovery receipt before final dir removal."""
+    """Remove files/subdirs first; create exclusive receipt before final dir removal."""
+    receipt_path = _receipt_path_for(version_dir_resolved)
+    _ensure_not_exists(receipt_path)
+
     file_errors: list[str] = []
     for target in removal_targets:
         try:
@@ -360,24 +431,16 @@ def _execute_manifest_last_removal(
             + "; ".join(dir_errors)
         )
 
-    receipt_path = _receipt_path_for(version_dir_resolved)
-    if receipt_path.is_symlink():
-        raise InstallError(f"Refusing symlink recovery receipt: {receipt_path}")
-    receipt_path.write_text(
-        json.dumps(
-            {
-                "commit": commit,
-                "tree": tree,
-                "tag": tag,
-                "version_dir": str(version_dir_resolved),
-                "uid": os.getuid() if hasattr(os, "getuid") else None,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    _write_exclusive_receipt(
+        receipt_path,
+        {
+            "commit": commit,
+            "tree": tree,
+            "tag": tag,
+            "version_dir": str(version_dir_resolved),
+            "uid": os.getuid() if hasattr(os, "getuid") else None,
+        },
     )
-    os.chmod(receipt_path, 0o600)
 
     if manifest_path is not None and manifest_path.exists():
         try:
@@ -401,24 +464,47 @@ def _execute_manifest_last_removal(
         receipt_path.unlink()
 
 
-def _recover_from_receipt(receipt_path: Path, home: Path) -> None:
-    """Complete interrupted final-directory removal using a validated recovery receipt."""
+def _recover_from_receipt(receipt_path: Path, repo: Path, home: Path) -> None:
+    """Complete interrupted final-directory removal with full Git & artifact checks."""
     _validate_no_symlink_ancestors(receipt_path, home)
-    _validate_owned_regular_file(receipt_path, "recovery receipt")
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt = _read_owned_regular_json(receipt_path, "recovery receipt")
+
+    required = {"commit", "tree", "tag", "version_dir", "uid"}
+    if not required.issubset(receipt.keys()):
+        raise InstallError("Recovery receipt missing required fields.")
+
     uid = os.getuid() if hasattr(os, "getuid") else None
-    if receipt.get("uid") is not None and uid is not None and receipt["uid"] != uid:
+    if receipt["uid"] is not None and uid is not None and receipt["uid"] != uid:
         raise InstallError("Recovery receipt UID mismatch.")
 
-    commit = receipt.get("commit", "")
-    tree = receipt.get("tree", "")
-    tag, expected_vdir, _, _ = _derive_install_paths(home, commit, tree)
-    if receipt.get("tag") != tag or receipt.get("version_dir") != str(expected_vdir):
+    commit = receipt["commit"]
+    tree = receipt["tree"]
+    if not isinstance(commit, str) or not isinstance(tree, str):
+        raise InstallError("Recovery receipt identity fields must be strings.")
+
+    # Independently reconcile frozen Git identity before any removal.
+    _reconstruct_frozen_src_hashes(repo, commit, tree)
+
+    tag, expected_vdir, expected_launcher, expected_desktop = _derive_install_paths(
+        home, commit, tree
+    )
+    if receipt["tag"] != tag or receipt["version_dir"] != str(expected_vdir):
         raise InstallError("Recovery receipt identity mismatch.")
     if receipt_path.resolve() != _receipt_path_for(expected_vdir.resolve()):
         raise InstallError("Recovery receipt path mismatch.")
 
-    _validate_no_symlink_ancestors(expected_vdir, home)
+    for target in (expected_vdir, expected_launcher, expected_desktop):
+        _validate_no_symlink_ancestors(target, home)
+
+    if expected_launcher.exists() or expected_launcher.is_symlink():
+        raise InstallError(
+            f"Cannot complete receipt recovery while launcher remains: {expected_launcher}"
+        )
+    if expected_desktop.exists() or expected_desktop.is_symlink():
+        raise InstallError(
+            f"Cannot complete receipt recovery while desktop entry remains: {expected_desktop}"
+        )
+
     if expected_vdir.exists():
         if expected_vdir.is_symlink() or not expected_vdir.is_dir():
             raise InstallError(f"Invalid version_dir during recovery: {expected_vdir}")
@@ -435,27 +521,19 @@ def uninstall_frozen_candidate(
     repo: Path,
     home: Path | None = None,
 ) -> None:
-    """Require repo verification, anchor paths, and roll back candidate safely."""
-    effective_home = home if home is not None else _infer_home_from_manifest(manifest_path)
+    """Require explicit home, repo verification, and safe rollback/recovery."""
+    effective_home = home if home is not None else Path.home()
     _validate_no_symlink_ancestors(manifest_path, effective_home)
 
     # Support resuming final-directory recovery when manifest was already removed.
     if not manifest_path.exists() and not manifest_path.is_symlink():
         tag_dir = manifest_path.parent
         receipt_candidate = tag_dir.parent / f".{tag_dir.name}.recovery-receipt.json"
-        if receipt_candidate.exists():
-            _recover_from_receipt(receipt_candidate, effective_home)
+        if receipt_candidate.exists() or receipt_candidate.is_symlink():
+            _recover_from_receipt(receipt_candidate, repo=repo, home=effective_home)
             return
 
-    _validate_owned_regular_file(manifest_path, "manifest")
-
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise InstallError(f"Malformed manifest {manifest_path}: {exc}") from exc
-
-    if not isinstance(manifest, dict):
-        raise InstallError("Manifest root must be a JSON object.")
+    manifest = _read_owned_regular_json(manifest_path, "manifest")
 
     required_keys = {
         "commit",
@@ -564,11 +642,11 @@ def _cleanup_legacy_candidate(
     for target in (expected_vdir, expected_launcher, expected_desktop):
         _validate_no_symlink_ancestors(target, home)
 
-    receipt_candidate = _receipt_path_for(expected_vdir.resolve()) if expected_vdir.exists() else (
+    receipt_candidate = (
         home / ".local" / "share" / "cloudthrum" / "versions" / f".{tag}.recovery-receipt.json"
     )
-    if not expected_vdir.exists() and receipt_candidate.exists():
-        _recover_from_receipt(receipt_candidate, home)
+    if not expected_vdir.exists() and (receipt_candidate.exists() or receipt_candidate.is_symlink()):
+        _recover_from_receipt(receipt_candidate, repo=repo, home=home)
         return
 
     if expected_vdir.is_symlink() or not expected_vdir.is_dir():
@@ -577,8 +655,7 @@ def _cleanup_legacy_candidate(
     frozen_src = _reconstruct_frozen_src_hashes(repo, commit, tree)
     manifest_path = expected_vdir / "install-manifest.json"
     if manifest_path.exists():
-        _validate_owned_regular_file(manifest_path, "legacy manifest")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = _read_owned_regular_json(manifest_path, "legacy manifest")
         if manifest.get("commit") != commit or manifest.get("tree") != tree:
             raise InstallError("Legacy manifest identity mismatch.")
         if manifest.get("files") != frozen_src:
@@ -695,7 +772,7 @@ def main(argv: list[str] | None = None) -> int:
     uninst = sub.add_parser("uninstall")
     uninst.add_argument("--manifest", type=Path, required=True)
     uninst.add_argument("--repo", type=Path, required=True)
-    uninst.add_argument("--home", type=Path, default=None)
+    uninst.add_argument("--home", type=Path, default=Path.home())
 
     r4_cmd = sub.add_parser("cleanup-r4")
     r4_cmd.add_argument("--repo", type=Path, required=True)
