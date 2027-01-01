@@ -202,6 +202,169 @@ class FrozenInstallerTests(unittest.TestCase):
             self.assertFalse(desktop_path.exists())
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-touch")
 
+    def test_ancestor_symlink_foreign_root_inventory_tampering_and_dir_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            home = base / "home"
+            home.mkdir()
+            commit, tree = self._init_temp_repo(repo)
+
+            # 1. Ancestor symlink substitution blocks install.
+            sym_home = base / "sym_home"
+            sym_home.mkdir()
+            real_bin = base / "real_bin"
+            real_bin.mkdir()
+            (sym_home / ".local").mkdir()
+            (sym_home / ".local" / "bin").symlink_to(real_bin)
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.install_frozen_candidate(repo, commit, tree, sym_home)
+
+            # 2. Foreign installation root blocks rollback.
+            manifest_path = _INSTALLER.install_frozen_candidate(repo, commit, tree, home)
+            other_home = base / "other_home"
+            other_home.mkdir()
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=other_home)
+            self.assertTrue(manifest_path.is_file())
+
+            # 3. Manifest inventory manipulation detected against frozen git source.
+            orig_text = manifest_path.read_text(encoding="utf-8")
+            tampered = json.loads(orig_text)
+            tampered["files"].pop("src/cloudthrum/__init__.py")
+            manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=home)
+
+            # 4. Interrupted directory cleanup preserves manifest and recovers cleanly.
+            manifest_path.write_text(orig_text, encoding="utf-8")
+            real_rmdir = Path.rmdir
+            src_dir = Path(tampered["version_dir"]) / "src"
+
+            def _flaky_rmdir(self_path: Path) -> None:
+                if self_path.resolve() == src_dir.resolve():
+                    raise OSError("simulated busy directory")
+                real_rmdir(self_path)
+
+            with patch.object(Path, "rmdir", _flaky_rmdir):
+                with self.assertRaises(_INSTALLER.InstallError) as ctx:
+                    _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=home)
+                self.assertIn("manifest preserved", str(ctx.exception))
+
+            self.assertTrue(manifest_path.is_file())
+            _INSTALLER.uninstall_frozen_candidate(manifest_path, repo=repo, home=home)
+            self.assertFalse(Path(tampered["version_dir"]).exists())
+
+    def test_legacy_r4_and_prototype_cleanup_preserves_active_and_sentinel_files(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+
+            # Install synthetic active R6 candidate (HEAD) that must remain untouched.
+            r6_commit = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            r6_tree = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "HEAD^{tree}"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            r6_manifest = _INSTALLER.install_frozen_candidate(repo_root, r6_commit, r6_tree, home)
+
+            # Unrelated sentinel config/data that must remain untouched.
+            sentinel = home / ".config" / "onedrive-personal" / "config"
+            sentinel.parent.mkdir(parents=True)
+            sentinel.write_text("sync_dir = ~/OneDrive-Personal\n", encoding="utf-8")
+
+            # Construct synthetic legacy R4 installation with legacy manifest + __pycache__.
+            r4_tag, r4_vdir, r4_launcher, r4_desktop = _INSTALLER._derive_install_paths(
+                home, _INSTALLER.R4_COMMIT, _INSTALLER.R4_TREE
+            )
+            r4_vdir.mkdir(parents=True)
+            subprocess.run(
+                f'git -C "{repo_root}" archive --format=tar {_INSTALLER.R4_COMMIT} src | tar -xf - -C "{r4_vdir}"',
+                shell=True,
+                check=True,
+            )
+            r4_src_hashes = _INSTALLER._reconstruct_frozen_src_hashes(
+                repo_root, _INSTALLER.R4_COMMIT, _INSTALLER.R4_TREE
+            )
+            (r4_vdir / "install-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "commit": _INSTALLER.R4_COMMIT,
+                        "tree": _INSTALLER.R4_TREE,
+                        "version_dir": str(r4_vdir),
+                        "launcher": str(r4_launcher),
+                        "desktop_file": str(r4_desktop),
+                        "files": r4_src_hashes,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r4_launcher.parent.mkdir(parents=True, exist_ok=True)
+            r4_launcher.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'export PYTHONPATH="{r4_vdir / "src"}"\n'
+                'exec python3 -m cloudthrum.app "$@"\n',
+                encoding="utf-8",
+            )
+            r4_desktop.parent.mkdir(parents=True, exist_ok=True)
+            r4_desktop.write_text(
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                f"Name=CloudThrum ({r4_tag})\n"
+                "Comment=Graphical OneDrive monitor (frozen candidate)\n"
+                f"Exec={r4_launcher}\n"
+                "Terminal=false\n"
+                "Categories=Utility;Network;\n"
+                "StartupNotify=true\n",
+                encoding="utf-8",
+            )
+            pycache = r4_vdir / "src" / "cloudthrum" / "__pycache__"
+            pycache.mkdir()
+            (pycache / "__init__.cpython-313.pyc").write_bytes(b"\x00\x01")
+
+            # Tampered R4 launcher must refuse cleanup without deleting.
+            orig_launcher = r4_launcher.read_text(encoding="utf-8")
+            r4_launcher.write_text("tampered", encoding="utf-8")
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.cleanup_legacy_r4(repo_root, home)
+            self.assertTrue(r4_vdir.exists())
+            r4_launcher.write_text(orig_launcher, encoding="utf-8")
+
+            # Clean R4 removal succeeds and cleans legacy bytecode.
+            _INSTALLER.cleanup_legacy_r4(repo_root, home)
+            self.assertFalse(r4_vdir.exists())
+            self.assertFalse(r4_launcher.exists())
+            self.assertFalse(r4_desktop.exists())
+
+            # Construct synthetic historical G1-G2 prototype installation.
+            proto_dir = home / ".local" / "share" / "onedrive-manager"
+            proto_dir.mkdir(parents=True)
+            proto_mgr = proto_dir / "manager.py"
+            proto_mgr.write_bytes(
+                (repo_root / "qualification" / "g1-g2" / "manager.py").read_bytes()
+            )
+            proto_desk = home / ".local" / "share" / "applications" / "onedrive-manager.desktop"
+            proto_desk.write_text(
+                f"[Desktop Entry]\nName=OneDrive Manager\nExec=python3 {proto_mgr}\n",
+                encoding="utf-8",
+            )
+
+            _INSTALLER.cleanup_legacy_prototype(home)
+            self.assertFalse(proto_dir.exists())
+            self.assertFalse(proto_desk.exists())
+
+            # Active R6 candidate and unrelated sentinel remain completely intact.
+            self.assertTrue(r6_manifest.is_file())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "sync_dir = ~/OneDrive-Personal\n")
+
 
 if __name__ == "__main__":
     unittest.main()
