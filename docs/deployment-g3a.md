@@ -21,13 +21,14 @@ python3 scripts/install_g3a_candidate.py install \
 
 ## 2. Manifest-Driven Rollback & Partial-Failure Recovery
 
-Rollback validates:
+Rollback requires `--repo` and validates:
 - No symlink ancestors from `--home` down to every installation path.
 - `version_dir`, `launcher`, and `desktop_file` independently derived from `(home, commit, tree)` and reconciled with `tag`.
-- Complete manifest fields, mandatory 64-char SHA-256 hashes, and (when `--repo` is supplied) exact frozen-source inventory reconciliation.
+- Complete manifest fields, mandatory 64-char SHA-256 hashes, launcher/desktop template hashes, and exact frozen-source inventory reconciliation against `--repo`.
+- No unexpected directories, special files, symlinks, or unverified bytecode inside `version_dir`.
 - Every removal target before the first `unlink()`.
 
-`install-manifest.json` is unlinked **only after** all installed files, permitted `src/**/__pycache__/*.pyc` files, and subdirectories under `version_dir` are removed. If file or directory cleanup is interrupted, `install-manifest.json` survives so re-running `uninstall` resumes cleanly:
+`install-manifest.json` is unlinked only after all installed files, verified `src/**/__pycache__/*.pyc` bytecode, and subdirectories under `version_dir` are removed. Before unlinking `install-manifest.json` and calling `rmdir(version_dir)`, a bounded recovery receipt (`.<tag>.recovery-receipt.json`) is written in `versions/` and removed only after `rmdir(version_dir)` succeeds, so even an interrupted final `rmdir` can be safely resumed by re-running `uninstall`:
 
 ```bash
 python3 scripts/install_g3a_candidate.py uninstall \
@@ -56,10 +57,14 @@ ls -la ~/.local/share/cloudthrum/versions/g3-a-8e4f902-37bcca4/install-manifest.
 # 2. Remove legacy R4 installation (reconstructs frozen R4 source from commit d00594bb27bf85acf37f8d8d41f0f6beaf1da5b8)
 python3 scripts/install_g3a_candidate.py cleanup-r4 --repo /path/to/cloudthrum
 
-# 3. Remove historical G1-G2 prototype installation (verifies manager.py SHA-256 8a45ad572a1feb4ae429d6e44bdc1d925a39e9add65bb2617cbb6df54de11dc6)
-python3 scripts/install_g3a_candidate.py cleanup-g1-g2
+# 3. Inspect historical G1-G2 desktop entry read-only to establish its exact SHA-256
+cat ~/.local/share/applications/onedrive-manager.desktop
+sha256sum ~/.local/share/applications/onedrive-manager.desktop
 
-# 4. Verify only R6 remains
+# 4. Remove historical G1-G2 prototype installation (verifies manager.py SHA-256 8a45ad572a1feb4ae429d6e44bdc1d925a39e9add65bb2617cbb6df54de11dc6 and exact desktop SHA-256)
+python3 scripts/install_g3a_candidate.py cleanup-g1-g2 --desktop-sha256 <EXACT_DESKTOP_SHA256>
+
+# 5. Verify only R6 remains
 ls -la ~/.local/share/cloudthrum/versions/ ~/.local/bin/ ~/.local/share/applications/
 ```
 

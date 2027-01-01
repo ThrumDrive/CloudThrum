@@ -17,6 +17,7 @@ from pathlib import Path
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TAG_RE = re.compile(r"^g3-a-[0-9a-f]{7}-[0-9a-f]{7}$")
+_PYC_RE = re.compile(r"^(.+)\.cpython-\d+(?:-pytest-[^./]+)?\.pyc$")
 
 R4_COMMIT = "d00594bb27bf85acf37f8d8d41f0f6beaf1da5b8"
 R4_TREE = "a6f4ebd944e9da20f54a47326c39a73c3b2386b4"
@@ -101,6 +102,37 @@ def _derive_install_paths(home: Path, commit: str, tree: str) -> tuple[str, Path
     return tag, version_dir, launcher, desktop_file
 
 
+def _expected_launcher_and_desktop(
+    tag: str, version_dir: Path, launcher: Path, legacy_r4: bool = False
+) -> tuple[bytes, bytes]:
+    if legacy_r4:
+        launcher_text = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f'export PYTHONPATH="{version_dir / "src"}"\n'
+            'exec python3 -m cloudthrum.app "$@"\n'
+        )
+    else:
+        launcher_text = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "export PYTHONDONTWRITEBYTECODE=1\n"
+            f'export PYTHONPATH="{version_dir / "src"}"\n'
+            'exec python3 -B -m cloudthrum.app "$@"\n'
+        )
+    desktop_text = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name=CloudThrum ({tag})\n"
+        "Comment=Graphical OneDrive monitor (frozen candidate)\n"
+        f"Exec={launcher}\n"
+        "Terminal=false\n"
+        "Categories=Utility;Network;\n"
+        "StartupNotify=true\n"
+    )
+    return launcher_text.encode("utf-8"), desktop_text.encode("utf-8")
+
+
 def _reconstruct_frozen_src_hashes(repo: Path, commit: str, tree: str) -> dict[str, str]:
     """Verify commit/tree in `repo` and compute exact expected `src/` SHA-256 map."""
     actual_commit = _git_rev_parse(repo, f"{commit}^{{commit}}")
@@ -176,27 +208,12 @@ def install_frozen_candidate(
     if extracted_files != expected_src:
         raise InstallError("Extracted source inventory failed frozen-source verification.")
 
-    launcher.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        "export PYTHONDONTWRITEBYTECODE=1\n"
-        f'export PYTHONPATH="{version_dir / "src"}"\n'
-        'exec python3 -B -m cloudthrum.app "$@"\n',
-        encoding="utf-8",
+    launcher_bytes, desktop_bytes = _expected_launcher_and_desktop(
+        tag, version_dir, launcher, legacy_r4=False
     )
+    launcher.write_bytes(launcher_bytes)
     os.chmod(launcher, 0o755)
-
-    desktop_file.write_text(
-        "[Desktop Entry]\n"
-        "Type=Application\n"
-        f"Name=CloudThrum ({tag})\n"
-        "Comment=Graphical OneDrive monitor (frozen candidate)\n"
-        f"Exec={launcher}\n"
-        "Terminal=false\n"
-        "Categories=Utility;Network;\n"
-        "StartupNotify=true\n",
-        encoding="utf-8",
-    )
+    desktop_file.write_bytes(desktop_bytes)
     os.chmod(desktop_file, 0o644)
 
     manifest_path = version_dir / "install-manifest.json"
@@ -206,9 +223,9 @@ def install_frozen_candidate(
         "tag": tag,
         "version_dir": str(version_dir),
         "launcher": str(launcher),
-        "launcher_sha256": hashlib.sha256(launcher.read_bytes()).hexdigest(),
+        "launcher_sha256": hashlib.sha256(launcher_bytes).hexdigest(),
         "desktop_file": str(desktop_file),
-        "desktop_sha256": hashlib.sha256(desktop_file.read_bytes()).hexdigest(),
+        "desktop_sha256": hashlib.sha256(desktop_bytes).hexdigest(),
         "uid": os.getuid() if hasattr(os, "getuid") else None,
         "files": extracted_files,
     }
@@ -230,20 +247,31 @@ def _infer_home_from_manifest(manifest_path: Path) -> Path:
 def _collect_verified_targets_and_bytecode(
     version_dir_resolved: Path,
     manifest_path: Path,
-    recorded_files: dict[str, str],
+    frozen_src: dict[str, str],
 ) -> list[Path]:
-    """Verify all installed files and allow only `__pycache__/*.pyc` under `src/`."""
+    """Verify installed files, expected dirs, and candidate-owned `__pycache__/*.pyc`."""
     removal_targets: list[Path] = []
     verified_paths: list[Path] = []
+    expected_dirs: set[Path] = {version_dir_resolved}
+    allowed_py_stems: dict[Path, set[str]] = {}
 
-    for rel, expected_sha in recorded_files.items():
+    for rel, expected_sha in frozen_src.items():
         if not isinstance(rel, str) or not isinstance(expected_sha, str) or not _HEX64_RE.match(expected_sha):
-            raise InstallError(f"Invalid manifest file entry for {rel!r}.")
+            raise InstallError(f"Invalid source inventory entry for {rel!r}.")
         if Path(rel).is_absolute() or ".." in Path(rel).parts:
-            raise InstallError(f"Unsafe manifest relative path: {rel}")
+            raise InstallError(f"Unsafe relative path: {rel}")
         candidate = (version_dir_resolved / rel).resolve()
         if version_dir_resolved not in candidate.parents:
             raise InstallError(f"Refusing path outside version_dir: {candidate}")
+
+        cur_parent = candidate.parent
+        while cur_parent != version_dir_resolved:
+            expected_dirs.add(cur_parent)
+            cur_parent = cur_parent.parent
+
+        if candidate.suffix == ".py":
+            allowed_py_stems.setdefault(candidate.parent, set()).add(candidate.stem)
+
         if candidate.is_symlink():
             raise InstallError(f"Refusing symlink installed file: {candidate}")
         if candidate.exists():
@@ -255,34 +283,54 @@ def _collect_verified_targets_and_bytecode(
             verified_paths.append(candidate)
             removal_targets.append(candidate)
 
-    src_root = version_dir_resolved / "src"
+    allowed_pycache_dirs = {
+        py_dir / "__pycache__" for py_dir in allowed_py_stems
+    }
     expected_set = set(verified_paths) | {manifest_path.resolve()}
+
     for item in version_dir_resolved.rglob("*"):
         if item.is_symlink():
             raise InstallError(f"Refusing unexpected symlink inside version_dir: {item}")
-        if item.is_file():
-            resolved = item.resolve()
-            if resolved in expected_set:
-                continue
-            if (
-                src_root in resolved.parents
-                and resolved.parent.name == "__pycache__"
-                and resolved.suffix == ".pyc"
-            ):
+        st = os.lstat(item)
+        if stat.S_ISDIR(st.st_mode):
+            resolved_dir = item.resolve()
+            if resolved_dir not in expected_dirs and resolved_dir not in allowed_pycache_dirs:
+                raise InstallError(
+                    f"Unexpected directory inside version_dir; refusing rollback: {item}"
+                )
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            raise InstallError(
+                f"Refusing special file inside version_dir: {item}"
+            )
+        resolved = item.resolve()
+        if resolved in expected_set:
+            continue
+        pycache_dir = resolved.parent
+        if pycache_dir in allowed_pycache_dirs:
+            match = _PYC_RE.match(resolved.name)
+            if match and match.group(1) in allowed_py_stems.get(pycache_dir.parent, set()):
                 removal_targets.append(resolved)
                 continue
-            raise InstallError(
-                f"Unexpected file inside version_dir; refusing rollback: {item}"
-            )
+        raise InstallError(
+            f"Unexpected or unverified file inside version_dir; refusing rollback: {item}"
+        )
     return removal_targets
+
+
+def _receipt_path_for(version_dir_resolved: Path) -> Path:
+    return version_dir_resolved.parent / f".{version_dir_resolved.name}.recovery-receipt.json"
 
 
 def _execute_manifest_last_removal(
     removal_targets: list[Path],
     version_dir_resolved: Path,
     manifest_path: Path | None,
+    commit: str,
+    tree: str,
+    tag: str,
 ) -> None:
-    """Remove files and subdirectories first; remove manifest only after dir cleanup."""
+    """Remove files/subdirs first; write recovery receipt before final dir removal."""
     file_errors: list[str] = []
     for target in removal_targets:
         try:
@@ -312,12 +360,32 @@ def _execute_manifest_last_removal(
             + "; ".join(dir_errors)
         )
 
+    receipt_path = _receipt_path_for(version_dir_resolved)
+    if receipt_path.is_symlink():
+        raise InstallError(f"Refusing symlink recovery receipt: {receipt_path}")
+    receipt_path.write_text(
+        json.dumps(
+            {
+                "commit": commit,
+                "tree": tree,
+                "tag": tag,
+                "version_dir": str(version_dir_resolved),
+                "uid": os.getuid() if hasattr(os, "getuid") else None,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(receipt_path, 0o600)
+
     if manifest_path is not None and manifest_path.exists():
         try:
             manifest_path.unlink()
         except OSError as exc:
             raise InstallError(
-                f"Partial rollback failure removing manifest {manifest_path}: {exc}"
+                f"Partial rollback failure removing manifest {manifest_path} "
+                f"(recovery receipt preserved at {receipt_path}): {exc}"
             ) from exc
 
     if version_dir_resolved.is_dir():
@@ -325,18 +393,60 @@ def _execute_manifest_last_removal(
             version_dir_resolved.rmdir()
         except OSError as exc:
             raise InstallError(
-                f"Partial directory cleanup failure removing {version_dir_resolved}: {exc}"
+                f"Final directory removal failed (recovery receipt preserved at "
+                f"{receipt_path}): {exc}"
             ) from exc
+
+    if receipt_path.exists():
+        receipt_path.unlink()
+
+
+def _recover_from_receipt(receipt_path: Path, home: Path) -> None:
+    """Complete interrupted final-directory removal using a validated recovery receipt."""
+    _validate_no_symlink_ancestors(receipt_path, home)
+    _validate_owned_regular_file(receipt_path, "recovery receipt")
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    if receipt.get("uid") is not None and uid is not None and receipt["uid"] != uid:
+        raise InstallError("Recovery receipt UID mismatch.")
+
+    commit = receipt.get("commit", "")
+    tree = receipt.get("tree", "")
+    tag, expected_vdir, _, _ = _derive_install_paths(home, commit, tree)
+    if receipt.get("tag") != tag or receipt.get("version_dir") != str(expected_vdir):
+        raise InstallError("Recovery receipt identity mismatch.")
+    if receipt_path.resolve() != _receipt_path_for(expected_vdir.resolve()):
+        raise InstallError("Recovery receipt path mismatch.")
+
+    _validate_no_symlink_ancestors(expected_vdir, home)
+    if expected_vdir.exists():
+        if expected_vdir.is_symlink() or not expected_vdir.is_dir():
+            raise InstallError(f"Invalid version_dir during recovery: {expected_vdir}")
+        if list(expected_vdir.iterdir()):
+            raise InstallError(
+                f"Refusing empty-directory recovery on non-empty directory: {expected_vdir}"
+            )
+        expected_vdir.rmdir()
+    receipt_path.unlink()
 
 
 def uninstall_frozen_candidate(
     manifest_path: Path,
-    repo: Path | None = None,
+    repo: Path,
     home: Path | None = None,
 ) -> None:
-    """Verify manifest, anchor paths, reconcile frozen source, and roll back safely."""
+    """Require repo verification, anchor paths, and roll back candidate safely."""
     effective_home = home if home is not None else _infer_home_from_manifest(manifest_path)
     _validate_no_symlink_ancestors(manifest_path, effective_home)
+
+    # Support resuming final-directory recovery when manifest was already removed.
+    if not manifest_path.exists() and not manifest_path.is_symlink():
+        tag_dir = manifest_path.parent
+        receipt_candidate = tag_dir.parent / f".{tag_dir.name}.recovery-receipt.json"
+        if receipt_candidate.exists():
+            _recover_from_receipt(receipt_candidate, effective_home)
+            return
+
     _validate_owned_regular_file(manifest_path, "manifest")
 
     try:
@@ -402,16 +512,21 @@ def uninstall_frozen_candidate(
         if not isinstance(h, str) or not _HEX64_RE.match(h):
             raise InstallError(f"Invalid or missing mandatory hash '{hash_key}'.")
 
+    expected_launcher_bytes, expected_desktop_bytes = _expected_launcher_and_desktop(
+        tag, expected_vdir, expected_launcher, legacy_r4=False
+    )
+    if manifest["launcher_sha256"] != hashlib.sha256(expected_launcher_bytes).hexdigest():
+        raise InstallError("Manifest launcher_sha256 does not match expected launcher template.")
+    if manifest["desktop_sha256"] != hashlib.sha256(expected_desktop_bytes).hexdigest():
+        raise InstallError("Manifest desktop_sha256 does not match expected desktop template.")
+
     recorded_files = manifest["files"]
     if not isinstance(recorded_files, dict) or not recorded_files:
         raise InstallError("Manifest 'files' must be a non-empty mapping.")
 
-    if repo is not None:
-        frozen_src = _reconstruct_frozen_src_hashes(repo, commit, tree)
-        if recorded_files != frozen_src:
-            raise InstallError(
-                "Manifest source inventory does not match frozen git source."
-            )
+    frozen_src = _reconstruct_frozen_src_hashes(repo, commit, tree)
+    if recorded_files != frozen_src:
+        raise InstallError("Manifest source inventory does not match frozen git source.")
 
     removal_targets: list[Path] = []
     for path, hash_val, label in (
@@ -428,56 +543,55 @@ def uninstall_frozen_candidate(
 
     removal_targets.extend(
         _collect_verified_targets_and_bytecode(
-            version_dir_resolved, manifest_path, recorded_files
+            version_dir_resolved, manifest_path, frozen_src
         )
     )
     _execute_manifest_last_removal(
-        removal_targets, version_dir_resolved, manifest_path
+        removal_targets, version_dir_resolved, manifest_path, commit, tree, tag
     )
 
 
-def cleanup_legacy_r4(repo: Path, home: Path) -> None:
-    """Safely remove the exact legacy R4 installation using frozen-source hashes."""
+def _cleanup_legacy_candidate(
+    repo: Path,
+    commit: str,
+    tree: str,
+    home: Path,
+) -> None:
+    """Safely remove an exact legacy R4-style candidate using frozen-source hashes."""
     tag, expected_vdir, expected_launcher, expected_desktop = _derive_install_paths(
-        home, R4_COMMIT, R4_TREE
+        home, commit, tree
     )
     for target in (expected_vdir, expected_launcher, expected_desktop):
         _validate_no_symlink_ancestors(target, home)
 
-    if expected_vdir.is_symlink() or not expected_vdir.is_dir():
-        raise InstallError(f"Legacy R4 version_dir not found or invalid: {expected_vdir}")
+    receipt_candidate = _receipt_path_for(expected_vdir.resolve()) if expected_vdir.exists() else (
+        home / ".local" / "share" / "cloudthrum" / "versions" / f".{tag}.recovery-receipt.json"
+    )
+    if not expected_vdir.exists() and receipt_candidate.exists():
+        _recover_from_receipt(receipt_candidate, home)
+        return
 
-    frozen_src = _reconstruct_frozen_src_hashes(repo, R4_COMMIT, R4_TREE)
+    if expected_vdir.is_symlink() or not expected_vdir.is_dir():
+        raise InstallError(f"Legacy version_dir not found or invalid: {expected_vdir}")
+
+    frozen_src = _reconstruct_frozen_src_hashes(repo, commit, tree)
     manifest_path = expected_vdir / "install-manifest.json"
     if manifest_path.exists():
-        _validate_owned_regular_file(manifest_path, "legacy R4 manifest")
+        _validate_owned_regular_file(manifest_path, "legacy manifest")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("commit") != R4_COMMIT or manifest.get("tree") != R4_TREE:
-            raise InstallError("Legacy R4 manifest identity mismatch.")
+        if manifest.get("commit") != commit or manifest.get("tree") != tree:
+            raise InstallError("Legacy manifest identity mismatch.")
         if manifest.get("files") != frozen_src:
-            raise InstallError("Legacy R4 manifest inventory does not match frozen R4 source.")
+            raise InstallError("Legacy manifest inventory does not match frozen source.")
 
-    expected_launcher_bytes = (
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f'export PYTHONPATH="{expected_vdir / "src"}"\n'
-        'exec python3 -m cloudthrum.app "$@"\n'
-    ).encode("utf-8")
-    expected_desktop_bytes = (
-        "[Desktop Entry]\n"
-        "Type=Application\n"
-        f"Name=CloudThrum ({tag})\n"
-        "Comment=Graphical OneDrive monitor (frozen candidate)\n"
-        f"Exec={expected_launcher}\n"
-        "Terminal=false\n"
-        "Categories=Utility;Network;\n"
-        "StartupNotify=true\n"
-    ).encode("utf-8")
+    expected_launcher_bytes, expected_desktop_bytes = _expected_launcher_and_desktop(
+        tag, expected_vdir, expected_launcher, legacy_r4=True
+    )
 
     removal_targets: list[Path] = []
     for path, expected_bytes, label in (
-        (expected_launcher, expected_launcher_bytes, "legacy R4 launcher"),
-        (expected_desktop, expected_desktop_bytes, "legacy R4 desktop file"),
+        (expected_launcher, expected_launcher_bytes, "legacy launcher"),
+        (expected_desktop, expected_desktop_bytes, "legacy desktop file"),
     ):
         if path.is_symlink():
             raise InstallError(f"Refusing symlink {label}: {path}")
@@ -496,11 +610,24 @@ def cleanup_legacy_r4(repo: Path, home: Path) -> None:
         removal_targets,
         expected_vdir.resolve(),
         manifest_path if manifest_path.exists() else None,
+        commit,
+        tree,
+        tag,
     )
 
 
-def cleanup_legacy_prototype(home: Path) -> None:
-    """Safely remove the historical G1-G2 prototype installation only."""
+def cleanup_legacy_r4(repo: Path, home: Path) -> None:
+    """Safely remove the exact legacy R4 installation."""
+    _cleanup_legacy_candidate(repo, R4_COMMIT, R4_TREE, home)
+
+
+def cleanup_legacy_prototype(home: Path, desktop_sha256: str) -> None:
+    """Safely remove the historical G1-G2 prototype with exact SHA-256 verification."""
+    if not _HEX64_RE.match(desktop_sha256):
+        raise InstallError(
+            "cleanup-g1-g2 requires an exact 64-char SHA-256 for onedrive-manager.desktop."
+        )
+
     proto_dir = home / ".local" / "share" / "onedrive-manager"
     manager_py = proto_dir / "manager.py"
     desktop_file = home / ".local" / "share" / "applications" / "onedrive-manager.desktop"
@@ -531,10 +658,10 @@ def cleanup_legacy_prototype(home: Path) -> None:
 
     if desktop_file.exists():
         _validate_owned_regular_file(desktop_file, "historical onedrive-manager.desktop")
-        content = desktop_file.read_text(encoding="utf-8")
-        if "onedrive-manager/manager.py" not in content and "OneDrive Manager" not in content:
+        actual_desk_sha = hashlib.sha256(desktop_file.read_bytes()).hexdigest()
+        if actual_desk_sha != desktop_sha256:
             raise InstallError(
-                f"Unexpected desktop entry content in {desktop_file}; refusing cleanup."
+                f"Historical desktop entry SHA-256 mismatch ({actual_desk_sha}); refusing cleanup."
             )
         targets.append(desktop_file)
 
@@ -567,7 +694,7 @@ def main(argv: list[str] | None = None) -> int:
 
     uninst = sub.add_parser("uninstall")
     uninst.add_argument("--manifest", type=Path, required=True)
-    uninst.add_argument("--repo", type=Path, default=None)
+    uninst.add_argument("--repo", type=Path, required=True)
     uninst.add_argument("--home", type=Path, default=None)
 
     r4_cmd = sub.add_parser("cleanup-r4")
@@ -575,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
     r4_cmd.add_argument("--home", type=Path, default=Path.home())
 
     g1_cmd = sub.add_parser("cleanup-g1-g2")
+    g1_cmd.add_argument("--desktop-sha256", required=True)
     g1_cmd.add_argument("--home", type=Path, default=Path.home())
 
     args = parser.parse_args(argv)
@@ -590,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         cleanup_legacy_r4(args.repo, args.home)
         print("Removed legacy R4 installation cleanly.")
         return 0
-    cleanup_legacy_prototype(args.home)
+    cleanup_legacy_prototype(args.home, desktop_sha256=args.desktop_sha256)
     print("Removed historical G1-G2 prototype installation cleanly.")
     return 0
 
