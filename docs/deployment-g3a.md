@@ -21,12 +21,15 @@ python3 scripts/install_g3a_candidate.py install \
 
 ## 2. Manifest-Driven Rollback (No Wildcard Deletion)
 
-Remove only the exact paths recorded in `install-manifest.json`:
+Rollback independently derives `version_dir`, `launcher`, and `desktop_file` from the manifest's `commit`, `tree`, and home root, reconciles `tag`, verifies mandatory SHA-256 hashes and ownership for every target before any destructive operation, and preserves `install-manifest.json` if any removal fails so rollback can be safely repeated:
 
 ```bash
 python3 scripts/install_g3a_candidate.py uninstall \
   --manifest ~/.local/share/cloudthrum/versions/g3-a-<short_commit>-<short_tree>/install-manifest.json
 ```
+
+> [!NOTE]
+> Rollback verification narrows TOCTOU and rejects manifest substitution, symlinks, and unexpected files, but cannot provide atomic exclusion against concurrent same-UID filesystem mutations between verification and unlink.
 
 ## 3. Apps Lab Native Verification Commands
 

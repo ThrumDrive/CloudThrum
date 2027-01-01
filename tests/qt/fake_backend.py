@@ -36,10 +36,21 @@ if MODE == "crash":
 if MODE == "unexpected_exit":
     sys.exit(0)
 
-sys.stdout.write("Syncing changes from OneDrive\\n")
-sys.stdout.flush()
-sys.stdout.write("Sync with OneDrive is complete\\n")
-sys.stdout.flush()
+if MODE == "microsoft_reconcile":
+    sys.stdout.write("Syncing changes from OneDrive\\n")
+    sys.stdout.flush()
+    sys.stdout.write("Sync with Microsoft OneDrive is complete\\n")
+    sys.stdout.flush()
+    time.sleep(0.15)
+    sys.stdout.write("Syncing changes from OneDrive...\\n")
+    sys.stdout.flush()
+    sys.stdout.write("Sync with Microsoft OneDrive is complete\\n")
+    sys.stdout.flush()
+else:
+    sys.stdout.write("Syncing changes from OneDrive\\n")
+    sys.stdout.flush()
+    sys.stdout.write("Sync with OneDrive is complete\\n")
+    sys.stdout.flush()
 
 while running:
     time.sleep(0.05)

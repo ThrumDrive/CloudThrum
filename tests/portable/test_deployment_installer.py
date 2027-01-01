@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _SCRIPT_PATH = (
     Path(__file__).resolve().parents[2] / "scripts" / "install_g3a_candidate.py"
@@ -135,6 +136,71 @@ class FrozenInstallerTests(unittest.TestCase):
             (pycache / "__init__.cpython-313.pyc").write_bytes(b"\x00\x01")
             _INSTALLER.uninstall_frozen_candidate(manifest2)
             self.assertFalse(vdir2.exists())
+
+    def test_rollback_rejects_substitution_missing_hashes_bad_identity_and_recovers_partial(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            home = base / "home"
+            home.mkdir()
+            commit, tree = self._init_temp_repo(repo)
+
+            sentinel = home / "unrelated-sentinel.txt"
+            sentinel.write_text("do-not-touch", encoding="utf-8")
+
+            manifest_path = _INSTALLER.install_frozen_candidate(repo, commit, tree, home)
+            orig_manifest_text = manifest_path.read_text(encoding="utf-8")
+            orig_manifest = json.loads(orig_manifest_text)
+
+            # 1. Path substitution in manifest must be rejected before any unlink.
+            tampered = dict(orig_manifest)
+            tampered["launcher"] = str(sentinel)
+            manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.uninstall_frozen_candidate(manifest_path, home=home)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-touch")
+            self.assertTrue(Path(orig_manifest["launcher"]).is_file())
+
+            # 2. Missing mandatory hash must be rejected.
+            tampered2 = dict(orig_manifest)
+            tampered2.pop("desktop_sha256")
+            manifest_path.write_text(json.dumps(tampered2), encoding="utf-8")
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.uninstall_frozen_candidate(manifest_path, home=home)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-touch")
+
+            # 3. Inconsistent candidate identity (tag vs commit/tree) must be rejected.
+            tampered3 = dict(orig_manifest)
+            tampered3["tag"] = "g3-a-0000000-0000000"
+            manifest_path.write_text(json.dumps(tampered3), encoding="utf-8")
+            with self.assertRaises(_INSTALLER.InstallError):
+                _INSTALLER.uninstall_frozen_candidate(manifest_path, home=home)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-touch")
+
+            # Restore valid manifest and simulate interrupted partial rollback.
+            manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+            real_unlink = Path.unlink
+            desktop_path = Path(orig_manifest["desktop_file"])
+
+            def _flaky_unlink(self_path: Path, *args, **kwargs) -> None:
+                if self_path == desktop_path:
+                    raise OSError("simulated transient unlink error")
+                real_unlink(self_path, *args, **kwargs)
+
+            with patch.object(Path, "unlink", _flaky_unlink):
+                with self.assertRaises(_INSTALLER.InstallError) as ctx:
+                    _INSTALLER.uninstall_frozen_candidate(manifest_path, home=home)
+                self.assertIn("manifest preserved", str(ctx.exception))
+
+            # Manifest must still exist for recovery, and sentinel is untouched.
+            self.assertTrue(manifest_path.is_file())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-touch")
+
+            # Repeating rollback completes cleanly.
+            _INSTALLER.uninstall_frozen_candidate(manifest_path, home=home)
+            self.assertFalse(Path(orig_manifest["version_dir"]).exists())
+            self.assertFalse(desktop_path.exists())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-touch")
 
 
 if __name__ == "__main__":

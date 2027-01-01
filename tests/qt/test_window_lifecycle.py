@@ -253,8 +253,11 @@ class WindowLifecycleTests(unittest.TestCase):
     def test_microsoft_onedrive_completion_updates_last_sync_label(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            exe = write_fake_onedrive(home, mode="normal")
+            exe = write_fake_onedrive(home, mode="microsoft_reconcile")
             profile = _prepare_selective_home(home, exe)
+            lock = InstanceLock(profile.lock_file)
+            self.assertTrue(lock.acquire())
+
             backend = QtBackendProcess()
             win_holder: list[CloudThrumWindow] = []
             ctrl = MonitorController(
@@ -265,18 +268,62 @@ class WindowLifecycleTests(unittest.TestCase):
                     win_holder[0].apply_state(s) if win_holder else None
                 ),
             )
-            window = CloudThrumWindow(ctrl, auto_start=False)
+            backend.bind_callbacks(
+                on_started=ctrl.on_backend_started,
+                on_output=ctrl.on_backend_output,
+                on_finished=ctrl.on_backend_finished,
+                on_error=ctrl.on_backend_error,
+            )
+            window = CloudThrumWindow(ctrl, instance_lock=lock, auto_start=True)
             win_holder.append(window)
-            self.assertIn("Not yet observed", window.last_sync_label.text())
+            window.show()
+            try:
+                self.assertIn("Not yet observed", window.last_sync_label.text())
 
-            ctrl.preflight_and_start()
-            ctrl.on_backend_started(999)
-            ctrl.on_backend_output(b"Sync with Microsoft OneDrive is complete\n")
-            self._app.processEvents()
+                self.assertTrue(
+                    _pump_until(
+                        self._app,
+                        lambda: ctrl.snapshot().state == MonitorState.SYNCED,
+                    )
+                )
+                first_ts = ctrl.snapshot().last_successful_sync_at
+                self.assertIsNotNone(first_ts)
+                self.assertNotIn("Not yet observed", window.last_sync_label.text())
 
-            self.assertEqual(ctrl.snapshot().state, MonitorState.SYNCED)
-            self.assertNotIn("Not yet observed", window.last_sync_label.text())
-            window.close()
+                # Wait for subsequent reconciliation completion to update timestamp.
+                self.assertTrue(
+                    _pump_until(
+                        self._app,
+                        lambda: (
+                            ctrl.snapshot().state == MonitorState.SYNCED
+                            and ctrl.snapshot().last_successful_sync_at is not None
+                            and ctrl.snapshot().last_successful_sync_at > first_ts
+                        ),
+                    )
+                )
+                second_ts = ctrl.snapshot().last_successful_sync_at
+                assert first_ts is not None and second_ts is not None
+                self.assertGreater(second_ts, first_ts)
+                self.assertIn(
+                    second_ts.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+                    window.last_sync_label.text(),
+                )
+
+                with patch.object(window, "confirm_stop_on_close", return_value=True):
+                    window.close()
+                self.assertTrue(_pump_until(self._app, lambda: not window.isVisible()))
+                self.assertEqual(ctrl.snapshot().state, MonitorState.STOPPED)
+                self.assertFalse(backend.is_running())
+                self.assertFalse(lock.is_acquired)
+            finally:
+                if backend.is_running():
+                    ctrl.request_stop()
+                    _pump_until(self._app, lambda: not backend.is_running(), timeout_s=3.0)
+                if window.isVisible():
+                    with patch.object(window, "confirm_stop_on_close", return_value=True):
+                        window.close()
+                        _pump_until(self._app, lambda: not window.isVisible(), timeout_s=2.0)
+                lock.release()
 
     def test_application_metadata_and_duplicate_dialog_branding(self) -> None:
         configure_application_metadata(self._app)
@@ -300,20 +347,22 @@ class WindowLifecycleTests(unittest.TestCase):
                 backend=QtBackendProcess(),
             )
             window = CloudThrumWindow(ctrl, auto_start=False)
-            window.show()
-            window.resize(420, 320)
-            self._app.processEvents()
+            try:
+                window.show()
+                window.resize(420, 320)
+                self._app.processEvents()
 
-            self.assertGreater(window.status_label.height(), 16)
-            self.assertGreater(window.start_button.height(), 16)
-            self.assertGreater(window.stop_button.height(), 16)
-            self.assertGreaterEqual(window.output.height(), 96)
+                self.assertGreater(window.status_label.height(), 16)
+                self.assertGreater(window.start_button.height(), 16)
+                self.assertGreater(window.stop_button.height(), 16)
+                self.assertGreaterEqual(window.output.height(), 96)
 
-            window.resize(800, 600)
-            self._app.processEvents()
-            expanded_log_height = window.output.height()
-            self.assertGreater(expanded_log_height, 150)
-            window.close()
+                window.resize(800, 600)
+                self._app.processEvents()
+                expanded_log_height = window.output.height()
+                self.assertGreater(expanded_log_height, 150)
+            finally:
+                window.close()
 
 
 if __name__ == "__main__":
