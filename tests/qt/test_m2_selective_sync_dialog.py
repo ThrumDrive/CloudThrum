@@ -142,6 +142,7 @@ class M2DialogTests(unittest.TestCase):
 
     def test_interactive_oauth_discovery_and_disconnect_workflow(self) -> None:
         import tempfile
+        import time
         import urllib.request
         from pathlib import Path
         from PyQt6.QtWidgets import QApplication
@@ -151,7 +152,7 @@ class M2DialogTests(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"
-            state_dir.mkdir()
+            state_dir.mkdir(mode=0o700)
             store = PrivateTokenStore(state_dir)
             auth_mgr = GraphAuthManager(
                 client_id="synthetic-client-id",
@@ -202,21 +203,105 @@ class M2DialogTests(unittest.TestCase):
                 url_opener=_simulate_browser,
                 transport_factory=_FakeTransport,
             )
+            auth_outcomes: list[tuple[object, str]] = []
+            disc_outcomes: list[tuple[object, str]] = []
+            dialog._auth_done.connect(lambda _g, ident, err: auth_outcomes.append((ident, err)))
+            dialog._discovery_done.connect(lambda _g, snap, err: disc_outcomes.append((snap, err)))
+
             try:
                 dialog.connect_microsoft_account()
-                deadline = 0
-                while dialog.tree.topLevelItemCount() == 0 and deadline < 50:
+
+                auth_deadline = time.monotonic() + 5.0
+                while not auth_outcomes and time.monotonic() < auth_deadline:
                     app.processEvents()
-                    deadline += 1
+                    time.sleep(0.01)
+                self.assertTrue(auth_outcomes, "Timed out waiting for authentication completion.")
+                auth_ident, auth_err = auth_outcomes[0]
+                self.assertEqual(auth_err, "")
+                self.assertIsNotNone(auth_ident)
+
+                disc_deadline = time.monotonic() + 5.0
+                while not disc_outcomes and time.monotonic() < disc_deadline:
+                    app.processEvents()
+                    time.sleep(0.01)
+                self.assertTrue(disc_outcomes, "Timed out waiting for folder discovery completion.")
+                disc_snap, disc_err = disc_outcomes[0]
+                self.assertEqual(disc_err, "")
+                self.assertIsNotNone(disc_snap)
+
                 self.assertEqual(len(opened_urls), 1)
                 self.assertIn("qt@example.com", dialog.account_label.text())
                 self.assertIn("drv-qt", dialog.account_label.text())
-                self.assertIsNotNone(store.load())
+                self.assertIn("Unbound", dialog.account_label.text())
+                self.assertEqual(dialog.tree.topLevelItemCount(), 1)
+                self.assertEqual(dialog.tree.topLevelItem(0).text(0), "Documents")
+                persisted = store.load()
+                self.assertIsNotNone(persisted)
+                self.assertEqual(persisted.identity.user_principal_name, "qt@example.com")
+                self.assertFalse(dialog.apply_button.isEnabled())
 
                 dialog.disconnect_microsoft_account()
                 self.assertIsNone(store.load())
                 self.assertIn("Not connected", dialog.account_label.text())
                 self.assertIn("/Documents", dialog.preview_box.toPlainText())
+            finally:
+                dialog.close()
+
+    def test_interactive_oauth_worker_failure_stays_disconnected(self) -> None:
+        import tempfile
+        import time
+        import urllib.request
+        from pathlib import Path
+        from PyQt6.QtWidgets import QApplication
+        from cloudthrum.core.graph_auth import GraphAuthManager, PrivateTokenStore
+        from cloudthrum.qt.selective_sync_dialog import SelectiveSyncDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(mode=0o700)
+            store = PrivateTokenStore(state_dir)
+            auth_mgr = GraphAuthManager(
+                client_id="synthetic-client-id",
+                token_store=store,
+                http_requester=lambda _m, _u, **_kw: (_ for _ in ()).throw(
+                    RuntimeError("synthetic token failure")
+                ),
+            )
+
+            def _simulate_browser(url: str) -> bool:
+                from urllib.parse import parse_qs, urlparse
+
+                qs = parse_qs(urlparse(url).query)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                opener.open(
+                    f"{qs['redirect_uri'][0]}?code=qt-code&state={qs['state'][0]}",
+                    timeout=2.0,
+                ).read()
+                return True
+
+            dialog = SelectiveSyncDialog(
+                current_rules=("/Documents",),
+                state_dir=state_dir,
+                auth_manager=auth_mgr,
+                client_id="synthetic-client-id",
+                url_opener=_simulate_browser,
+            )
+            auth_outcomes: list[tuple[object, str]] = []
+            dialog._auth_done.connect(lambda _g, ident, err: auth_outcomes.append((ident, err)))
+            try:
+                dialog.connect_microsoft_account()
+                deadline = time.monotonic() + 5.0
+                while not auth_outcomes and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.01)
+                self.assertTrue(auth_outcomes, "Timed out waiting for failed auth worker.")
+                ident, err = auth_outcomes[0]
+                self.assertIsNone(ident)
+                self.assertIn("synthetic token failure", err)
+                self.assertIn("Not connected", dialog.account_label.text())
+                self.assertIsNone(store.load())
+                self.assertFalse(dialog.apply_button.isEnabled())
             finally:
                 dialog.close()
 

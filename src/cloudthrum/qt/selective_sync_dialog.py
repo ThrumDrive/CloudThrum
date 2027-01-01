@@ -277,7 +277,7 @@ class SelectiveSyncDialog(QDialog):
                 else IdentityTrustLevel.UNBOUND
             ),
         )
-        who = identity.user_principal_name or identity.display_name or identity.account_id
+        who = identity.user_principal_name or identity.account_id
         self.account_label.setText(
             f"Connected: {who} | Drive: {identity.drive_id} | {status.summary}"
         )
@@ -318,6 +318,7 @@ class SelectiveSyncDialog(QDialog):
             redirect_uri = listener.redirect_uri
         except Exception as exc:
             self._active_listener = None
+            self._auth_cancel_event = None
             self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
             self.source_label.setText(f"Unable to start loopback sign-in listener: {exc}")
             return
@@ -340,6 +341,7 @@ class SelectiveSyncDialog(QDialog):
         if not self._url_opener(auth_url):
             listener.stop()
             self._active_listener = None
+            self._auth_cancel_event = None
             self.connect_button.setEnabled(True)
             self.cancel_auth_button.setEnabled(False)
             self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
@@ -411,6 +413,7 @@ class SelectiveSyncDialog(QDialog):
         self.connect_button.setEnabled(True)
         self.cancel_auth_button.setEnabled(False)
         if identity is None:
+            self._sync_auth_ui(None)
             self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
             self.source_label.setText(error or "Microsoft account sign-in failed.")
             return

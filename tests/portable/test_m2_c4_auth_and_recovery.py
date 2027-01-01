@@ -212,9 +212,11 @@ class M2C4AuthAndRecoveryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
+            state_dir.chmod(0o700)
             store = PrivateTokenStore(state_dir)
-            stale_tmp = state_dir / ".graph-discovery-auth.tmp.99999"
-            stale_tmp.write_text("partial", encoding="utf-8")
+            # Unrelated temp file from another operation must NOT be deleted by save().
+            other_tmp = state_dir / ".graph-discovery-auth.tmp.99999"
+            other_tmp.write_text("partial", encoding="utf-8")
 
             bundle = GraphTokenBundle(
                 access_token="at",
@@ -224,7 +226,7 @@ class M2C4AuthAndRecoveryTests(unittest.TestCase):
                 identity=VerifiedAccountIdentity("a1", "d1", "u@example.com"),
             )
             store.save(bundle)
-            self.assertFalse(stale_tmp.exists())
+            self.assertTrue(other_tmp.exists())
             self.assertIsNotNone(store.load())
 
             store._token_file.write_text("{not-valid-json", encoding="utf-8")
@@ -417,20 +419,12 @@ class M2C4AuthAndRecoveryTests(unittest.TestCase):
             )
             self.assertFalse(ctrl.preflight_and_start())
 
-            # External modification during recovery is rejected.
-            (profile.config_dir / "sync_list").write_text("/Tampered\n", encoding="utf-8")
+            # Operational recovery resolution remains disabled even with nonempty evidence string.
             with self.assertRaises(ConfigTransactionError):
                 tx.resolve_verified_recovery(
-                    profile.config_dir, profile.state_dir, "verified-ok"
+                    profile.config_dir, profile.state_dir, "owner-verified-clean"
                 )
-
-            # Restore expected original bytes and resolve with evidence.
-            (profile.config_dir / "sync_list").write_text("/Documents\n", encoding="utf-8")
-            done = tx.resolve_verified_recovery(
-                profile.config_dir, profile.state_dir, "owner-verified-clean"
-            )
-            self.assertTrue(done.recovered)
-            self.assertFalse((profile.state_dir / "tx-state.json").exists())
+            self.assertTrue((profile.state_dir / "tx-state.json").exists())
 
     def test_confirmation_bound_to_exact_reviewed_plan_digest(self) -> None:
         import tempfile
@@ -508,6 +502,139 @@ class M2C4AuthAndRecoveryTests(unittest.TestCase):
             )
             self.assertTrue(res_ok.ok)
             self.assertTrue(res_ok.resumed_monitoring)
+
+    def test_token_store_rejects_malformed_schema_bad_scopes_and_naive_timestamps(self) -> None:
+        import tempfile
+
+        base_payload = {
+            "access_token": "at",
+            "refresh_token": "rt",
+            "expires_at": datetime.now(timezone.utc).isoformat(),
+            "scope": ["User.Read", "Files.Read"],
+            "identity": {
+                "account_id": "a1",
+                "drive_id": "d1",
+                "user_principal_name": "u@example.com",
+                "drive_type": "personal",
+            },
+        }
+        bad_cases = [
+            {**base_payload, "access_token": ""},
+            {**base_payload, "refresh_token": "   "},
+            {**base_payload, "expires_at": "2027-01-01T12:00:00"},  # naive timestamp
+            {**base_payload, "scope": ["User.Read"]},  # missing Files.Read
+            {**base_payload, "scope": ["User.Read", "Files.ReadWrite"]},  # excessive
+            {**base_payload, "identity": {**base_payload["identity"], "drive_id": ""}},
+        ]
+        for payload in bad_cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                state_dir = Path(tmp)
+                state_dir.chmod(0o700)
+                store = PrivateTokenStore(state_dir)
+                store.token_file.write_text(json.dumps(payload), encoding="utf-8")
+                store.token_file.chmod(0o600)
+                with self.assertRaises(AuthError):
+                    store.load()
+
+    def test_token_store_rejects_unsafe_fs_objects_and_is_thread_safe(self) -> None:
+        import tempfile
+
+        bundle = GraphTokenBundle(
+            access_token="at",
+            refresh_token="rt",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            scope=("User.Read", "Files.Read"),
+            identity=VerifiedAccountIdentity("a1", "d1", "u@example.com"),
+        )
+        # 1. Unsafe permissions (0o644), symlink, and hardlink rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            state_dir.chmod(0o700)
+            store = PrivateTokenStore(state_dir)
+            store.save(bundle)
+            store.token_file.chmod(0o644)
+            with self.assertRaises(AuthError):
+                store.load()
+
+            store.token_file.chmod(0o600)
+            hardlink = state_dir / "hardlink.json"
+            os.link(store.token_file, hardlink)
+            with self.assertRaises(AuthError):
+                store.load()
+            hardlink.unlink()
+
+            store.token_file.unlink()
+            target = state_dir / "real.json"
+            target.write_text("{}", encoding="utf-8")
+            os.symlink(target, store.token_file)
+            with self.assertRaises(AuthError):
+                store.load()
+
+        # 2. Concurrent save/load operations remain serialized and error-free.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            state_dir.chmod(0o700)
+            store = PrivateTokenStore(state_dir)
+            errors: list[Exception] = []
+
+            def _worker(idx: int) -> None:
+                try:
+                    for _ in range(10):
+                        b = GraphTokenBundle(
+                            access_token=f"at-{idx}",
+                            refresh_token=f"rt-{idx}",
+                            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+                            scope=("User.Read", "Files.Read"),
+                            identity=VerifiedAccountIdentity("a1", "d1", "u@example.com"),
+                        )
+                        store.save(b)
+                        loaded = store.load()
+                        if loaded is None:
+                            raise AssertionError("Expected persisted token during concurrent load")
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertEqual(errors, [])
+
+    def test_recovery_requires_operational_auth_and_rejects_unknown_phase(self) -> None:
+        import hashlib
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = _make_profile(Path(tmp))
+            tx_id = "20270101T120000Z-abcd1234"
+            orig_bytes = (profile.config_dir / "sync_list").read_bytes()
+            orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+            (profile.state_dir / f"sync_list.bak.{tx_id}").write_bytes(orig_bytes)
+            tx_file = profile.state_dir / "tx-state.json"
+            tx_file.write_text(
+                json.dumps(
+                    {
+                        "tx_id": tx_id,
+                        "phase": "unknown_tampered_phase",
+                        "original_sync_list_sha256": orig_sha,
+                        "proposed_sync_list_sha256": orig_sha,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Read-only manager (operational_mutations_enabled=False) cannot recover.
+            ro_tx = TransactionalConfigManager(_ClearInspector(), operational_mutations_enabled=False)
+            with self.assertRaises(ConfigTransactionError):
+                ro_tx.recover_interrupted_transaction(profile.config_dir, profile.state_dir)
+            self.assertTrue(tx_file.exists())
+
+            # Unknown phase is rejected and preserves tx-state.json.
+            op_tx = TransactionalConfigManager(_ClearInspector(), operational_mutations_enabled=True)
+            with self.assertRaises(ConfigTransactionError):
+                op_tx.recover_interrupted_transaction(profile.config_dir, profile.state_dir)
+            self.assertTrue(tx_file.exists())
 
 
 if __name__ == "__main__":

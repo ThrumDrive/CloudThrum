@@ -255,128 +255,180 @@ class PrivateTokenStore:
     def __init__(self, state_dir: Path) -> None:
         self._state_dir = state_dir
         self._token_file = state_dir / "graph-discovery-auth.json"
+        self._store_lock = threading.Lock()
 
     @property
     def token_file(self) -> Path:
         return self._token_file
 
-    def _cleanup_stale_temps(self) -> None:
-        if not self._state_dir.is_dir():
-            return
-        for item in self._state_dir.iterdir():
-            if item.name.startswith(".graph-discovery-auth.tmp.") and item.is_file():
+    def save(self, bundle: GraphTokenBundle) -> None:
+        """Atomically persist token bundle via per-operation temp file, fsync, and os.replace."""
+        with self._store_lock:
+            validate_private_directory(self._state_dir)
+            if self._token_file.is_symlink():
+                raise AuthError(f"Refusing symlink token store: {self._token_file}")
+
+            payload = {
+                "access_token": bundle.access_token,
+                "refresh_token": bundle.refresh_token,
+                "expires_at": bundle.expires_at.isoformat(),
+                "scope": list(bundle.scope),
+                "identity": {
+                    "account_id": bundle.identity.account_id,
+                    "drive_id": bundle.identity.drive_id,
+                    "user_principal_name": bundle.identity.user_principal_name,
+                    "drive_type": bundle.identity.drive_type,
+                },
+            }
+            tmp_path = (
+                self._state_dir
+                / f".graph-discovery-auth.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+            )
+
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(tmp_path, flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+                written = 0
+                while written < len(data):
+                    n = os.write(fd, data[written:])
+                    if n <= 0:
+                        raise AuthError("Short write while persisting Graph token store.")
+                    written += n
+                os.fsync(fd)
+            except Exception:
+                os.close(fd)
                 try:
-                    item.unlink()
+                    tmp_path.unlink()
                 except OSError:
                     pass
-
-    def save(self, bundle: GraphTokenBundle) -> None:
-        """Atomically persist token bundle via temp file, fsync, and os.replace."""
-        validate_private_directory(self._state_dir)
-        self._cleanup_stale_temps()
-        if self._token_file.is_symlink():
-            raise AuthError(f"Refusing symlink token store: {self._token_file}")
-
-        payload = {
-            "access_token": bundle.access_token,
-            "refresh_token": bundle.refresh_token,
-            "expires_at": bundle.expires_at.isoformat(),
-            "scope": list(bundle.scope),
-            "identity": {
-                "account_id": bundle.identity.account_id,
-                "drive_id": bundle.identity.drive_id,
-                "user_principal_name": bundle.identity.user_principal_name,
-                "drive_type": bundle.identity.drive_type,
-            },
-        }
-        tmp_path = self._state_dir / f".graph-discovery-auth.tmp.{os.getpid()}"
-        if tmp_path.exists() or tmp_path.is_symlink():
-            tmp_path.unlink()
-
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(tmp_path, flags, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
-            written = 0
-            while written < len(data):
-                written += os.write(fd, data[written:])
-            os.fsync(fd)
-        except Exception:
+                raise
             os.close(fd)
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-            raise
-        os.close(fd)
 
-        os.replace(tmp_path, self._token_file)
-        _fsync_dir(self._state_dir)
+            try:
+                os.replace(tmp_path, self._token_file)
+                _fsync_dir(self._state_dir)
+            except Exception:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+                raise
 
     def load(self) -> GraphTokenBundle | None:
         """Load and strictly validate stored Graph token bundle."""
-        self._cleanup_stale_temps()
-        if not self._token_file.exists() and not self._token_file.is_symlink():
-            return None
+        with self._store_lock:
+            validate_private_directory(self._state_dir)
+            if not self._token_file.exists() and not self._token_file.is_symlink():
+                return None
 
-        lst = os.lstat(self._token_file)
-        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
-            raise AuthError("Unsafe token store file type or hardlink.")
-        uid = os.getuid() if hasattr(os, "getuid") else None
-        if uid is not None and lst.st_uid != uid:
-            raise AuthError("Unsafe UID on Graph token store.")
-        if lst.st_size > _MAX_AUTH_RESPONSE_BYTES:
-            raise AuthError("Stored Graph token file exceeds safe size.")
-
-        flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
-        fd = os.open(self._token_file, flags)
-        try:
-            raw = os.read(fd, _MAX_AUTH_RESPONSE_BYTES + 1)
-            if len(raw) > _MAX_AUTH_RESPONSE_BYTES:
+            lst = os.lstat(self._token_file)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+                raise AuthError("Unsafe token store file type or hardlink.")
+            uid = os.getuid() if hasattr(os, "getuid") else None
+            if uid is not None and lst.st_uid != uid:
+                raise AuthError("Unsafe UID on Graph token store.")
+            if (lst.st_mode & 0o077) != 0:
+                raise AuthError("Unsafe permissions on Graph token store (expected 0600).")
+            if lst.st_size > _MAX_AUTH_RESPONSE_BYTES:
                 raise AuthError("Stored Graph token file exceeds safe size.")
-            data = json.loads(raw.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise AuthError(f"Corrupt Graph token store: {exc}") from exc
-        finally:
-            os.close(fd)
 
-        if not isinstance(data, dict):
-            raise AuthError("Malformed Graph token store root object.")
-        required = {"access_token", "refresh_token", "expires_at", "scope", "identity"}
-        if not required.issubset(data.keys()):
-            raise AuthError("Graph token store missing required fields.")
-        ident = data["identity"]
-        if not isinstance(ident, dict) or not {"account_id", "drive_id", "user_principal_name"}.issubset(ident.keys()):
-            raise AuthError("Graph token store missing identity fields.")
-        if not isinstance(data["scope"], list):
-            raise AuthError("Graph token store 'scope' must be a list.")
+            flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
+            fd = os.open(self._token_file, flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+                    raise AuthError("Unsafe token store descriptor file type or hardlink.")
+                if (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+                    raise AuthError("Token store changed between lstat and open.")
+                if uid is not None and fst.st_uid != uid:
+                    raise AuthError("Unsafe UID on Graph token store descriptor.")
+                if (fst.st_mode & 0o077) != 0:
+                    raise AuthError("Unsafe permissions on Graph token store descriptor.")
 
-        try:
-            expires_at = datetime.fromisoformat(str(data["expires_at"]))
-        except ValueError as exc:
-            raise AuthError("Graph token store has invalid expires_at.") from exc
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = os.read(fd, _MAX_AUTH_RESPONSE_BYTES + 1 - total)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_AUTH_RESPONSE_BYTES:
+                        raise AuthError("Stored Graph token file exceeds safe size.")
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+                data = json.loads(raw.decode("utf-8"))
+            except AuthError:
+                raise
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise AuthError(f"Corrupt Graph token store: {exc}") from exc
+            finally:
+                os.close(fd)
 
-        return GraphTokenBundle(
-            access_token=str(data["access_token"]),
-            refresh_token=str(data["refresh_token"]),
-            expires_at=expires_at,
-            scope=tuple(str(s) for s in data["scope"]),
-            identity=VerifiedAccountIdentity(
-                account_id=str(ident["account_id"]),
-                drive_id=str(ident["drive_id"]),
-                user_principal_name=str(ident["user_principal_name"]),
-                drive_type=str(ident.get("drive_type", "personal")),
-            ),
-        )
+            if not isinstance(data, dict):
+                raise AuthError("Malformed Graph token store root object.")
+            required = {"access_token", "refresh_token", "expires_at", "scope", "identity"}
+            if not required.issubset(data.keys()):
+                raise AuthError("Graph token store missing required fields.")
+
+            access_token = data["access_token"]
+            refresh_token = data["refresh_token"]
+            expires_raw = data["expires_at"]
+            scope_raw = data["scope"]
+            ident = data["identity"]
+
+            if not isinstance(access_token, str) or not access_token.strip():
+                raise AuthError("Graph token store has invalid access_token.")
+            if not isinstance(refresh_token, str) or not refresh_token.strip():
+                raise AuthError("Graph token store has invalid refresh_token.")
+            if not isinstance(expires_raw, str) or not expires_raw.strip():
+                raise AuthError("Graph token store has invalid expires_at.")
+            if not isinstance(scope_raw, list) or not all(
+                isinstance(s, str) and s.strip() for s in scope_raw
+            ):
+                raise AuthError("Graph token store 'scope' must be a list of nonempty strings.")
+            granted_scopes = validate_granted_scopes(" ".join(scope_raw))
+
+            if not isinstance(ident, dict):
+                raise AuthError("Graph token store 'identity' must be an object.")
+            for key in ("account_id", "drive_id", "user_principal_name"):
+                val = ident.get(key)
+                if not isinstance(val, str) or not val.strip():
+                    raise AuthError(f"Graph token store missing valid identity.{key}.")
+            drive_type = ident.get("drive_type", "personal")
+            if not isinstance(drive_type, str) or not drive_type.strip():
+                raise AuthError("Graph token store has invalid identity.drive_type.")
+
+            try:
+                expires_at = datetime.fromisoformat(expires_raw)
+            except ValueError as exc:
+                raise AuthError("Graph token store has invalid expires_at.") from exc
+            if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+                raise AuthError("Graph token store expires_at must be timezone-aware.")
+
+            return GraphTokenBundle(
+                access_token=access_token,
+                refresh_token=refresh_token,
+                expires_at=expires_at,
+                scope=granted_scopes,
+                identity=VerifiedAccountIdentity(
+                    account_id=ident["account_id"],
+                    drive_id=ident["drive_id"],
+                    user_principal_name=ident["user_principal_name"],
+                    drive_type=drive_type,
+                ),
+            )
 
     def clear(self) -> None:
-        self._cleanup_stale_temps()
-        if self._token_file.is_symlink() or self._token_file.is_file():
-            self._token_file.unlink()
-            _fsync_dir(self._state_dir)
+        with self._store_lock:
+            if self._state_dir.exists():
+                validate_private_directory(self._state_dir)
+            if self._token_file.is_symlink() or self._token_file.is_file():
+                self._token_file.unlink()
+                _fsync_dir(self._state_dir)
 
 
 class GraphAuthManager:
