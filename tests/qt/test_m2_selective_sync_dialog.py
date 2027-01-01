@@ -25,6 +25,7 @@ from cloudthrum.qt.main_window import CloudThrumWindow
 from cloudthrum.qt.process_adapter import QtBackendProcess
 from cloudthrum.qt.selective_sync_dialog import (
     SelectiveSyncDialog,
+    WorkflowStage,
     format_storage_bytes,
 )
 
@@ -98,6 +99,23 @@ class M2DialogTests(unittest.TestCase):
             self._app.processEvents()
             self.assertTrue(dialog.refresh_button.isEnabled())
             self.assertIn("cancelled", dialog.source_label.text().lower())
+        finally:
+            dialog.close()
+
+    def test_workflow_stages_and_auth_required_banner(self) -> None:
+        dialog = SelectiveSyncDialog(
+            discovery_provider=None,
+            current_rules=("/Googlebook-Sync-Test/",),
+        )
+        try:
+            self.assertIn(
+                "authorization required", dialog.stage_label.text().lower()
+            )
+            self.assertIn("remains connected", dialog.source_label.text().lower())
+            dialog.set_workflow_stage(WorkflowStage.RECOVERY_REQUIRED)
+            self.assertEqual(
+                dialog.stage_label.text(), WorkflowStage.RECOVERY_REQUIRED.value
+            )
         finally:
             dialog.close()
 

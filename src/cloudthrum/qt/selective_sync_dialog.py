@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from enum import Enum
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
@@ -32,6 +33,21 @@ from cloudthrum.core.selection import (
     LocalAvailability,
     SelectionState,
 )
+
+
+class WorkflowStage(Enum):
+    """User-facing states for the M2 folder management workflow."""
+
+    SYNC_ACCOUNT_CONNECTED = "OneDrive synchronization account connected"
+    AUTH_REQUIRED = "Read-only folder discovery authorization required"
+    AUTH_IN_PROGRESS = "Authorizing read-only folder discovery..."
+    ACCOUNT_VERIFICATION = "Verifying Microsoft account and drive..."
+    DISCOVERING = "Discovering remote folders..."
+    SELECTION_READY = "Current synchronization selections"
+    PENDING_CHANGES = "Pending folder changes"
+    REVIEW_AND_CONFIRM = "Review and confirmation"
+    BLOCKED = "Changes blocked"
+    RECOVERY_REQUIRED = "Transaction recovery required"
 
 
 def format_storage_bytes(num_bytes: int | None) -> str:
@@ -85,6 +101,11 @@ class SelectiveSyncDialog(QDialog):
 
         self._discovery_done.connect(self._handle_discovery_done)
         self._discovery_progress.connect(self._handle_discovery_progress)
+        self._workflow_stage = (
+            WorkflowStage.SYNC_ACCOUNT_CONNECTED
+            if self._provider is not None
+            else WorkflowStage.AUTH_REQUIRED
+        )
 
         self.setWindowTitle("CloudThrum — Manage Synchronized Folders")
         self.setMinimumSize(520, 440)
@@ -98,8 +119,14 @@ class SelectiveSyncDialog(QDialog):
         heading.setObjectName("heading")
         layout.addWidget(heading)
 
+        self.stage_label = QLabel(self._workflow_stage.value)
+        self.stage_label.setObjectName("status")
+        self.stage_label.setWordWrap(True)
+        layout.addWidget(self.stage_label)
+
         self.source_label = QLabel(
-            "Select folders to synchronize. Changes are previewed before any update."
+            "Separate read-only permission is used to list your remote folders; "
+            "your OneDrive synchronization account remains connected."
         )
         self.source_label.setObjectName("subtitle")
         self.source_label.setWordWrap(True)
@@ -161,6 +188,11 @@ class SelectiveSyncDialog(QDialog):
         else:
             self._update_preview()
 
+    def set_workflow_stage(self, stage: WorkflowStage) -> None:
+        """Update the user-facing workflow stage banner."""
+        self._workflow_stage = stage
+        self.stage_label.setText(stage.value)
+
     def refresh_folders(self) -> None:
         """Start asynchronous folder discovery with cancellation & late-result fencing."""
         if self._provider is None or self._closed:
@@ -174,6 +206,7 @@ class SelectiveSyncDialog(QDialog):
         self._cancel_event = cancel_event
         self.refresh_button.setEnabled(False)
         self.cancel_discovery_button.setEnabled(True)
+        self.set_workflow_stage(WorkflowStage.DISCOVERING)
         self.source_label.setText("Discovering remote folders...")
 
         provider = self._provider
@@ -251,6 +284,15 @@ class SelectiveSyncDialog(QDialog):
             current_rules=self._current_rules,
             selected_paths=self._model.pending_selected_paths,
             blocked_exclusions=self._model.blocked_exclusions,
+            local_available_paths=(
+                {
+                    n.path
+                    for n in self._model.nodes()
+                    if self._model.is_locally_available(n.path)
+                }
+                if self._model.snapshot is not None
+                else None
+            ),
             require_authoritative_inventory=self._operational_apply_enabled,
         )
 
@@ -331,15 +373,27 @@ class SelectiveSyncDialog(QDialog):
 
     def _update_preview(self) -> None:
         plan = self.current_plan()
+        if not plan.ok:
+            self.set_workflow_stage(WorkflowStage.BLOCKED)
+        elif plan.additions or plan.removals:
+            self.set_workflow_stage(WorkflowStage.PENDING_CHANGES)
+        elif self._model.snapshot is not None:
+            self.set_workflow_stage(WorkflowStage.SELECTION_READY)
+
         lines: list[str] = [
             f"Currently synchronized: {', '.join(self._current_rules) or '(none)'}",
             f"Pending additions: {', '.join(plan.additions) or '(none)'}",
             f"Pending removals: {', '.join(plan.removals) or '(none)'}",
             f"Index rebuild (resync) required: {'Yes' if plan.requires_resync else 'No'}",
         ]
-        if plan.estimated_added_bytes is not None:
+        if plan.remote_folder_bytes is not None:
             lines.append(
-                f"Estimated download size: {format_storage_bytes(plan.estimated_added_bytes)}"
+                f"Remote folder size: {format_storage_bytes(plan.remote_folder_bytes)}"
+            )
+        if plan.estimated_additional_download_bytes is not None:
+            lines.append(
+                "Estimated additional download: "
+                f"{format_storage_bytes(plan.estimated_additional_download_bytes)}"
             )
         for msg in plan.warnings:
             lines.append(f"Notice: {msg}")

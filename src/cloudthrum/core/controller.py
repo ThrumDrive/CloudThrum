@@ -1,4 +1,4 @@
-"""Application controller coordinating preflight, backend process, decoding, and logging."""
+"""Application controller with shared monitor/transaction exclusion."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from typing import Protocol
 
 from cloudthrum.core.decoding import DecodedRecord, IncrementalLineDecoder
 from cloudthrum.core.history import BoundedLineBuffer
+from cloudthrum.core.locking import InstanceLock, LockAcquisitionError
 from cloudthrum.core.logging_utils import PrivateRotatingLogger, sanitize_log_line
 from cloudthrum.core.process_check import ProcessInspector
 from cloudthrum.core.profile import PreflightResult, ProfileConfig, validate_profile_preflight
@@ -30,7 +31,7 @@ class BackendProcess(Protocol):
 
 
 class MonitorController:
-    """Coordinates lifecycle, output decoding, state tracking, and bounded logging."""
+    """Coordinates lifecycle, shared op exclusion, decoding, state, and logging."""
 
     def __init__(
         self,
@@ -61,6 +62,7 @@ class MonitorController:
         self._on_state_changed = on_state_changed
         self._on_line_logged = on_line_logged
         self._preflight_pending = False
+        self._op_lock = InstanceLock(profile.state_dir / "cloudthrum-profile-op.lock")
 
     def snapshot(self) -> StateSnapshot:
         """Return the current monitor state snapshot."""
@@ -87,16 +89,43 @@ class MonitorController:
             and not snap.shutdown_pending
         )
 
+    def _has_unresolved_transaction(self) -> bool:
+        tx_file = self.profile.state_dir / "tx-state.json"
+        return tx_file.exists() or tx_file.is_symlink()
+
+    def _acquire_op_lock_or_fail(self) -> str | None:
+        if self._has_unresolved_transaction():
+            return (
+                "An unresolved configuration transaction exists; recover it "
+                "before starting synchronization."
+            )
+        try:
+            if not self._op_lock.acquire():
+                return (
+                    "Another CloudThrum operation (configuration transaction or "
+                    "monitor) holds the profile exclusion lock."
+                )
+        except LockAcquisitionError as exc:
+            return f"Unable to acquire profile exclusion lock: {exc}"
+        return None
+
     def run_preflight_checks(self) -> PreflightResult:
         """Run read-only preflight validation (safe to call from a worker thread)."""
         return validate_profile_preflight(self.profile, self._inspector)
 
     def begin_async_preflight(self) -> bool:
-        """Transition into STARTING for asynchronous preflight; returns False if busy."""
+        """Acquire shared op lock and transition into STARTING for async preflight."""
         if self._backend.is_running() or self._preflight_pending:
             return False
         snap = self._state_machine.snapshot()
         if snap.state in (MonitorState.STARTING, MonitorState.STOPPING):
+            return False
+
+        lock_err = self._acquire_op_lock_or_fail()
+        if lock_err is not None:
+            self._state_machine.on_start_failed(lock_err)
+            self._emit_line(lock_err)
+            self._notify_state()
             return False
 
         self._preflight_pending = True
@@ -113,12 +142,14 @@ class MonitorController:
         if cancelled or snap.shutdown_pending or snap.state == MonitorState.STOPPING:
             self._state_machine.on_stop_requested()
             self._state_machine.on_process_finished(exit_code=0, crashed=False)
+            self._op_lock.release()
             self._emit_line("Startup cancelled before backend launch.")
             self._notify_state()
             return False
 
         if not preflight.ok:
             self._state_machine.on_start_failed(preflight.reason)
+            self._op_lock.release()
             self._emit_line(preflight.reason)
             self._notify_state()
             return False
@@ -126,7 +157,7 @@ class MonitorController:
         return self._launch_backend()
 
     def preflight_and_start(self) -> bool:
-        """Synchronously validate profile prerequisites and start monitoring."""
+        """Synchronously acquire shared op lock, validate profile, and start monitoring."""
         if self._backend.is_running() or self._preflight_pending:
             return False
 
@@ -134,9 +165,17 @@ class MonitorController:
         if snap.state in (MonitorState.STARTING, MonitorState.STOPPING):
             return False
 
+        lock_err = self._acquire_op_lock_or_fail()
+        if lock_err is not None:
+            self._state_machine.on_start_failed(lock_err)
+            self._emit_line(lock_err)
+            self._notify_state()
+            return False
+
         preflight = validate_profile_preflight(self.profile, self._inspector)
         if not preflight.ok:
             self._state_machine.on_start_failed(preflight.reason)
+            self._op_lock.release()
             self._emit_line(preflight.reason)
             self._notify_state()
             return False
@@ -158,6 +197,7 @@ class MonitorController:
         except Exception as exc:
             reason = f"Failed to launch backend process: {exc}"
             self._state_machine.on_start_failed(reason)
+            self._op_lock.release()
             self._emit_line(reason)
             self._notify_state()
             return False
@@ -199,14 +239,16 @@ class MonitorController:
             snap = self._state_machine.snapshot()
             if snap.state in (MonitorState.STARTING, MonitorState.STOPPING):
                 self._state_machine.on_start_failed(message)
+                self._op_lock.release()
         self._notify_state()
 
     def on_backend_finished(self, exit_code: int, crashed: bool) -> None:
-        """Flush buffered output, classify exit, and update state."""
+        """Flush buffered output, classify exit, release shared op lock, and update state."""
         tail_records = self._decoder.flush_records()
         self._process_decoded_records(tail_records)
 
         self._state_machine.on_process_finished(exit_code=exit_code, crashed=crashed)
+        self._op_lock.release()
         snap = self._state_machine.snapshot()
         if snap.exit_kind == ExitKind.NORMAL:
             self._emit_line(f"Monitor exited cleanly (code {exit_code}).")

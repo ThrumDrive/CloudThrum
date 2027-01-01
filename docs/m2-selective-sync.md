@@ -1,22 +1,27 @@
-# CloudThrum M2 — Graphical Selective Synchronization Architecture (M2-C2)
+# CloudThrum M2 — Architecture, Auth & End-to-End Workflow (M2-C3)
 
-## 1. Remote Discovery Architecture Decision
+## 1. Microsoft Graph Public-Client Authentication (`core/graph_auth.py`)
 
-Direct inspection of `abraunegg/onedrive` `v2.5.12` (`src/main.d#L605`) confirms it provides no read-only remote folder-tree enumeration CLI command.
+- **Flow**: OAuth 2.0 Authorization Code with PKCE (`S256`) against `https://login.microsoftonline.com/consumers/oauth2/v2.0/...`.
+- **Zero embedded secrets**: Uses a public-client registration (`client_id` only); no client secrets are embedded, and no Azure paid services are required.
+- **Minimum read-only scopes**: `Files.Read User.Read offline_access`.
+- **Token isolation**: `PrivateTokenStore` stores tokens in `~/.local/state/onedrive-personal/graph-discovery-auth.json` (`0o600`, non-symlink, non-hardlink), **never** reading or reusing `abraunegg/onedrive`'s token files.
+- **Owner app registration prerequisites**: Register a free Microsoft Entra / personal-account public client app (supported account types: *Personal Microsoft accounts only*, redirect URI: `http://localhost:8765/callback` as Mobile & desktop application, delegated permissions: `Files.Read`, `User.Read`).
 
-**Recommended mechanism**: Read-only Microsoft Graph delegated API (`PaginatedGraphDiscoveryAdapter` in `src/cloudthrum/core/discovery.py`) over `https://graph.microsoft.com/v1.0/me/drive/...`:
-- **Minimum required scope**: `Files.Read` (plus `User.Read` / `offline_access` for account binding and refresh), **strictly separate** from `abraunegg/onedrive`'s own token store (CloudThrum never reads or repurposes `onedrive`'s `refresh_token`).
-- **Account & drive binding**: `DiscoverySnapshot` records `account_id` and `drive_id`; `plan_sync_rules()` rejects mismatches against the active profile.
-- **Security**: `validate_graph_url()` enforces `https://graph.microsoft.com/v1.0/...` on all `@odata.nextLink` pagination URLs, preventing credential forwarding to untrusted hosts, and detects pagination cycles, duplicate folder IDs/paths, and oversized traversals.
-- **Remaining owner authorization**: Delegated Microsoft Graph OAuth consent (`Files.Read`) is not yet wired and remains disabled in M2-C2.
+## 2. Verified Account & Drive Binding
 
-## 2. Backend `sync_list`, `--dry-run`, and `--resync` Findings (`v2.5.12`)
+- `GraphAuthManager.verify_authenticated_identity()` queries `GET https://graph.microsoft.com/v1.0/me` and `GET https://graph.microsoft.com/v1.0/me/drive` so `account_id`, `user_principal_name`, and `drive_id` come exclusively from authenticated Graph responses.
+- `reconcile_graph_identity_with_profile()` rejects account/drive mismatches and missing profile bindings.
+- **Limitation**: `abraunegg/onedrive` `v2.5.12` does not expose `account_id`/`drive_id` through a non-syncing CLI flag without `--display-sync-status`; operational Apply remains disabled until profile identity binding is independently established.
 
-- **Empty `sync_list` hazard** (`src/clientSideFiltering.d#L190-L202`): If `sync_list` contains no rules, `onedrive` disables selective filtering and synchronizes the **entire account**. `plan_sync_rules()` therefore blocks empty selections and distinguishes stopping synchronization from selecting zero folders.
-- **Partial parent exclusions**: Deselecting a child of an already-selected parent cannot be safely represented via positive-only rules without omitting loose files directly in the parent; `FolderSelectionModel` blocks this and explains how to deselect the parent and select specific subfolders instead.
-- **`--dry-run` vs `--resync` database effects** (`src/main.d#L745-L851`): `--dry-run` operates on an isolated dry-run database copy (`items-dryrun.sqlite3`) and cleans it up on exit, whereas an actual `--resync` rebuilds the live `items.sqlite3` database. Restoring `sync_list` configuration bytes does **not** roll back a completed or interrupted `--resync` database rebuild.
+## 3. Production-Oriented Discovery Transport (`core/discovery.py`)
 
-## 3. Transactional Configuration & UI Workflow
+- `UrllibGraphTransport` enforces `https://graph.microsoft.com/v1.0/...`, blocks all HTTP redirects (preventing `Authorization` header forwarding), enforces `4 MiB` response bounds, `15s` request timeouts, `60s` traversal deadlines, and bounded `429`/`503` retries respecting cancellation.
+- Exact folder names and IDs are preserved without `.strip()`. Missing `childCount` or malformed entries fail closed rather than silently producing an incomplete inventory.
 
-- `TransactionalConfigManager` (`src/cloudthrum/core/config_tx.py`) acquires a dedicated `InstanceLock` (`cloudthrum-tx.lock`), checks `ProcessInspector`, writes persistent `tx-state.json` (`0o600`), creates a `0o600` backup, runs `os.fsync` + `os.replace`, supports `recover_interrupted_transaction()`, and keeps `operational_mutations_enabled=False` by default.
-- `SelectiveSyncDialog` (`src/cloudthrum/qt/selective_sync_dialog.py`) runs asynchronous discovery with progress, cancellation, late-result fencing, human-readable storage sizes, and plain-language consequence previews.
+## 4. Shared Exclusion, Persistent Transactions & E2E Workflow (`controller.py`, `config_tx.py`, `workflow.py`)
+
+- `MonitorController` and `TransactionalConfigManager` share `state_dir / "cloudthrum-profile-op.lock"` (`InstanceLock`) and require `ProcessInspector`.
+- `MonitorController` blocks monitor startup if `tx-state.json` exists.
+- `TransactionalConfigManager.recover_interrupted_transaction()` enforces the same shared lock, `ProcessInspector`, `O_NOFOLLOW`/regular/ownership checks, independently derived `state_dir / f"sync_list.bak.{tx_id}"`, and refuses to overwrite externally modified `sync_list`.
+- `SelectiveSyncWorkflowCoordinator` exercises `Discover → Select → Review → Confirm → Stop monitor → Acquire exclusion → Validate (isolated temp dir) → Back up → Apply → Rebuild index → Verify → Resume monitoring` on synthetic backends, never auto-retrying ambiguous `--resync` outcomes or auto-resuming monitoring after unresolved transactions.

@@ -1,20 +1,25 @@
-"""Transactional synthetic-only configuration manager with persistent recovery."""
+"""Hardened transactional configuration manager with shared monitor exclusion."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
+import secrets
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cloudthrum.core._fs_safety import open_private_regular_file, validate_private_directory
-from cloudthrum.core.locking import InstanceLock
+from cloudthrum.core._fs_safety import validate_private_directory
+from cloudthrum.core.locking import InstanceLock, LockAcquisitionError
 from cloudthrum.core.process_check import ProcessInspector
 from cloudthrum.core.rule_planner import RulePlanResult
+
+_TX_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ConfigTransactionError(RuntimeError):
@@ -41,19 +46,35 @@ class RecoveryOutcome:
     message: str
 
 
+def _validate_owned_regular(path: Path, label: str) -> bytes:
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise ConfigTransactionError(f"Missing {label}: {path}") from exc
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise ConfigTransactionError(f"{label} must be a regular non-symlink file: {path}")
+    if lst.st_nlink != 1:
+        raise ConfigTransactionError(f"Refusing hardlinked {label}: {path}")
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    if uid is not None and lst.st_uid != uid:
+        raise ConfigTransactionError(f"Unsafe UID on {label}: {path}")
+    return path.read_bytes()
+
+
 def capture_config_snapshot(config_dir: Path) -> ConfigSnapshot:
     """Read and hash regular non-symlink `config` and `sync_list` files."""
+    if config_dir.is_symlink() or not config_dir.is_dir():
+        raise ConfigTransactionError(f"Invalid config_dir: {config_dir}")
     config_path = config_dir / "config"
     sync_list_path = config_dir / "sync_list"
-    for p, label in ((config_path, "config"), (sync_list_path, "sync_list")):
-        if p.is_symlink() or not p.is_file():
-            raise ConfigTransactionError(f"Invalid or missing {label}: {p}")
+    cfg_bytes = _validate_owned_regular(config_path, "config")
+    sl_bytes = _validate_owned_regular(sync_list_path, "sync_list")
 
     return ConfigSnapshot(
         config_path=config_path,
         sync_list_path=sync_list_path,
-        config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest(),
-        sync_list_sha256=hashlib.sha256(sync_list_path.read_bytes()).hexdigest(),
+        config_sha256=hashlib.sha256(cfg_bytes).hexdigest(),
+        sync_list_sha256=hashlib.sha256(sl_bytes).hexdigest(),
     )
 
 
@@ -88,103 +109,145 @@ def _write_exclusive_private_bytes(path: Path, data: bytes) -> None:
 
 
 class TransactionalConfigManager:
-    """Safely coordinates, backs up, dry-runs, and atomically replaces `sync_list`.
+    """Safely coordinates, backs up, validates, and atomically replaces `sync_list`.
 
-    `operational_mutations_enabled` defaults to False in M2 until backend
-    discovery and `--resync` recovery semantics are independently approved.
+    Requires mandatory `ProcessInspector` and shares `cloudthrum-profile-op.lock`
+    with `MonitorController`. `operational_mutations_enabled` defaults to False.
     """
 
     def __init__(
         self,
+        process_inspector: ProcessInspector,
         operational_mutations_enabled: bool = False,
-        process_inspector: ProcessInspector | None = None,
     ) -> None:
-        self.operational_mutations_enabled = operational_mutations_enabled
+        if process_inspector is None:
+            raise ValueError("ProcessInspector is mandatory for TransactionalConfigManager.")
         self._inspector = process_inspector
+        self.operational_mutations_enabled = operational_mutations_enabled
+
+    def _acquire_shared_lock_and_check_backend(self, state_dir: Path) -> InstanceLock:
+        try:
+            validate_private_directory(state_dir)
+            op_lock = InstanceLock(state_dir / "cloudthrum-profile-op.lock")
+            if not op_lock.acquire():
+                raise ConfigTransactionError(
+                    "Profile exclusion lock is held by an active monitor or transaction."
+                )
+        except LockAcquisitionError as exc:
+            raise ConfigTransactionError(f"Unable to acquire exclusion lock: {exc}") from exc
+
+        check = self._inspector.check_competing()
+        if not check.is_clear:
+            op_lock.release()
+            raise ConfigTransactionError(
+                f"Blocked by competing backend check: {check.message}"
+            )
+        return op_lock
 
     def recover_interrupted_transaction(
         self,
         config_dir: Path,
         state_dir: Path,
     ) -> RecoveryOutcome:
-        """Detect leftover `tx-state.json` and restore `sync_list` bytes from backup.
+        """Recover an interrupted transaction with full lock, inspector, and hash checks."""
+        op_lock = self._acquire_shared_lock_and_check_backend(state_dir)
+        try:
+            tx_file = state_dir / "tx-state.json"
+            if not tx_file.exists() and not tx_file.is_symlink():
+                return RecoveryOutcome(
+                    recovered=False,
+                    config_restored=False,
+                    backend_db_note="No interrupted transaction detected.",
+                    message="Clean state.",
+                )
 
-        Note: Restoring `sync_list` bytes does NOT restore OneDrive's SQLite
-        synchronization database (`items.sqlite3`) if a `--resync` already ran.
-        """
-        tx_file = state_dir / "tx-state.json"
-        if not tx_file.exists() and not tx_file.is_symlink():
+            tx_raw = _validate_owned_regular(tx_file, "transaction state")
+            tx_data = json.loads(tx_raw.decode("utf-8"))
+            if not isinstance(tx_data, dict):
+                raise ConfigTransactionError("Malformed tx-state.json object.")
+
+            tx_id = tx_data.get("tx_id", "")
+            phase = tx_data.get("phase", "")
+            orig_sl_sha = tx_data.get("original_sync_list_sha256", "")
+            prop_sl_sha = tx_data.get("proposed_sync_list_sha256", "")
+            if (
+                not isinstance(tx_id, str)
+                or not _TX_ID_RE.match(tx_id)
+                or not isinstance(orig_sl_sha, str)
+                or not _HEX64_RE.match(orig_sl_sha)
+            ):
+                raise ConfigTransactionError("Invalid tx_id or digest in tx-state.json.")
+
+            # Independently derive backup path under state_dir (never trust arbitrary path).
+            backup_path = state_dir / f"sync_list.bak.{tx_id}"
+            bak_bytes = _validate_owned_regular(backup_path, "transaction backup")
+            if hashlib.sha256(bak_bytes).hexdigest() != orig_sl_sha:
+                raise ConfigTransactionError(
+                    "Backup digest does not match original_sync_list_sha256."
+                )
+
+            sync_list_path = config_dir / "sync_list"
+            curr_sl_bytes = _validate_owned_regular(sync_list_path, "sync_list")
+            curr_sl_sha = hashlib.sha256(curr_sl_bytes).hexdigest()
+            if curr_sl_sha not in (orig_sl_sha, prop_sl_sha):
+                raise ConfigTransactionError(
+                    "sync_list was externally modified; refusing automatic recovery overwrite."
+                )
+
+            if phase == "ambiguous_backend_effect":
+                # Restore sync_list bytes, but keep explicit warning that backend DB may differ.
+                tmp_restore = config_dir / f".sync_list.restore.{os.getpid()}"
+                _write_exclusive_private_bytes(tmp_restore, bak_bytes)
+                os.replace(tmp_restore, sync_list_path)
+                _fsync_dir(config_dir)
+                tx_file.unlink()
+                return RecoveryOutcome(
+                    recovered=True,
+                    config_restored=True,
+                    backend_db_note=(
+                        "Ambiguous backend resync occurred; sync_list bytes were restored, "
+                        "but OneDrive's SQLite database and local files require manual verification."
+                    ),
+                    message="Recovered sync_list after ambiguous backend outcome.",
+                )
+
+            tmp_restore = config_dir / f".sync_list.restore.{os.getpid()}"
+            _write_exclusive_private_bytes(tmp_restore, bak_bytes)
+            os.replace(tmp_restore, sync_list_path)
+            _fsync_dir(config_dir)
+            tx_file.unlink()
             return RecoveryOutcome(
-                recovered=False,
-                config_restored=False,
-                backend_db_note="No interrupted transaction detected.",
-                message="Clean state.",
+                recovered=True,
+                config_restored=True,
+                backend_db_note=(
+                    "Configuration bytes were restored; backend synchronization database "
+                    "and local files are not modified by restoring sync_list."
+                ),
+                message="Interrupted configuration transaction recovered from backup.",
             )
-        if tx_file.is_symlink() or not tx_file.is_file():
-            raise ConfigTransactionError(f"Unsafe transaction state file: {tx_file}")
-
-        tx_data = json.loads(tx_file.read_text(encoding="utf-8"))
-        backup_path = Path(tx_data["backup_path"])
-        sync_list_path = config_dir / "sync_list"
-        expected_bak_sha = tx_data["sync_list_sha256"]
-
-        if backup_path.is_symlink() or not backup_path.is_file():
-            raise ConfigTransactionError(f"Missing or unsafe backup file: {backup_path}")
-        if hashlib.sha256(backup_path.read_bytes()).hexdigest() != expected_bak_sha:
-            raise ConfigTransactionError(
-                f"Backup hash mismatch during recovery: {backup_path}"
-            )
-
-        os.replace(backup_path, sync_list_path)
-        _fsync_dir(config_dir)
-        tx_file.unlink()
-        return RecoveryOutcome(
-            recovered=True,
-            config_restored=True,
-            backend_db_note=(
-                "Configuration bytes were restored, but OneDrive's SQLite database "
-                "state is not automatically rolled back by restoring sync_list."
-            ),
-            message="Interrupted configuration transaction recovered from backup.",
-        )
+        finally:
+            op_lock.release()
 
     def apply_plan(
         self,
         snapshot: ConfigSnapshot,
         plan: RulePlanResult,
         state_dir: Path,
-        monitor_running: bool = False,
-        dry_run_runner: Callable[[Path], bool] | None = None,
+        dry_run_runner: Callable[[Path], bool],
+        resync_runner: Callable[[Path], bool] | None = None,
     ) -> Path:
-        """Apply `plan` transactionally with lock, process check, persistent state, and rollback."""
+        """Apply `plan` transactionally with shared lock, inspector, persistent state, and rollback."""
         if not self.operational_mutations_enabled:
             raise ConfigTransactionError(
                 "Operational configuration changes are disabled in M2 until "
                 "backend discovery and resync recovery are independently approved."
             )
-        if monitor_running:
-            raise ConfigTransactionError(
-                "Cannot modify synchronization rules while monitor is running. "
-                "Stop monitoring first."
-            )
-        if self._inspector is not None:
-            check = self._inspector.check_competing()
-            if not check.is_clear:
-                raise ConfigTransactionError(
-                    f"Transaction blocked by competing backend check: {check.message}"
-                )
         if not plan.ok:
             raise ConfigTransactionError(
                 "Cannot apply invalid rule plan: " + "; ".join(plan.errors)
             )
 
-        validate_private_directory(state_dir)
-        tx_lock = InstanceLock(state_dir / "cloudthrum-tx.lock")
-        if not tx_lock.acquire():
-            raise ConfigTransactionError(
-                "Another configuration transaction is already in progress."
-            )
-
+        op_lock = self._acquire_shared_lock_and_check_backend(state_dir)
         tx_state_path = state_dir / "tx-state.json"
         try:
             if tx_state_path.exists() or tx_state_path.is_symlink():
@@ -202,44 +265,93 @@ class TransactionalConfigManager:
                     "Configuration changed externally after plan creation; aborting."
                 )
 
-            sync_list_path = snapshot.sync_list_path
-            if sync_list_path.is_symlink():
-                raise ConfigTransactionError(f"Refusing symlink sync_list: {sync_list_path}")
-
-            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            backup_path = sync_list_path.with_name(f"sync_list.bak.{ts}")
-            original_bytes = sync_list_path.read_bytes()
+            tx_id = (
+                datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                + "-"
+                + secrets.token_hex(4)
+            )
+            backup_path = state_dir / f"sync_list.bak.{tx_id}"
+            original_bytes = _validate_owned_regular(snapshot.sync_list_path, "sync_list")
             _write_exclusive_private_bytes(backup_path, original_bytes)
 
-            tx_payload = {
-                "phase": "backup_created",
-                "backup_path": str(backup_path),
-                "config_sha256": snapshot.config_sha256,
-                "sync_list_sha256": snapshot.sync_list_sha256,
-                "created_at": ts,
-            }
-            _write_exclusive_private_bytes(
-                tx_state_path,
-                (json.dumps(tx_payload, indent=2) + "\n").encode("utf-8"),
-            )
-
             proposed_bytes = ("\n".join(plan.proposed_rules) + "\n").encode("utf-8")
-            tmp_path = sync_list_path.with_name(f".sync_list.tmp.{os.getpid()}")
+            proposed_sha = hashlib.sha256(proposed_bytes).hexdigest()
+
+            def _write_tx_state(phase: str) -> None:
+                payload = {
+                    "tx_id": tx_id,
+                    "phase": phase,
+                    "original_config_sha256": snapshot.config_sha256,
+                    "original_sync_list_sha256": snapshot.sync_list_sha256,
+                    "proposed_sync_list_sha256": proposed_sha,
+                }
+                tmp_tx = state_dir / f".tx-state.tmp.{os.getpid()}"
+                _write_exclusive_private_bytes(
+                    tmp_tx, (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+                )
+                os.replace(tmp_tx, tx_state_path)
+                _fsync_dir(state_dir)
+
+            _write_tx_state("backup_created")
+
+            # Revalidate competing processes immediately before replacement.
+            recheck = self._inspector.check_competing()
+            if not recheck.is_clear:
+                tx_state_path.unlink()
+                raise ConfigTransactionError(
+                    f"Blocked by competing backend before replacement: {recheck.message}"
+                )
+
+            tmp_path = snapshot.sync_list_path.with_name(f".sync_list.tmp.{os.getpid()}")
             _write_exclusive_private_bytes(tmp_path, proposed_bytes)
 
             try:
-                os.replace(tmp_path, sync_list_path)
-                _fsync_dir(sync_list_path.parent)
-                if dry_run_runner is not None and not dry_run_runner(sync_list_path):
+                os.replace(tmp_path, snapshot.sync_list_path)
+                _fsync_dir(snapshot.sync_list_path.parent)
+                _write_tx_state("replaced")
+
+                if not dry_run_runner(snapshot.sync_list_path):
                     raise ConfigTransactionError(
-                        "Dry-run validation failed; restoring sync_list backup "
-                        "(note: dry-run uses an isolated DB copy)."
+                        "Dry-run validation failed; restoring sync_list backup."
                     )
+
+                if resync_runner is not None:
+                    _write_tx_state("rebuilding_index")
+                    try:
+                        resync_ok = resync_runner(snapshot.sync_list_path)
+                    except Exception as resync_exc:
+                        _write_tx_state("ambiguous_backend_effect")
+                        raise ConfigTransactionError(
+                            f"Ambiguous backend resync interruption ({resync_exc}); "
+                            "automatic retry disabled."
+                        ) from resync_exc
+                    if not resync_ok:
+                        _write_tx_state("ambiguous_backend_effect")
+                        raise ConfigTransactionError(
+                            "Backend index rebuild failed; sync_list backup preserved and "
+                            "automatic monitoring resume disabled."
+                        )
+
                 tx_state_path.unlink()
             except Exception as exc:
+                # If backend resync was ambiguous, keep tx-state.json for explicit recovery.
+                if tx_state_path.exists():
+                    try:
+                        st_obj = json.loads(tx_state_path.read_text(encoding="utf-8"))
+                        if st_obj.get("phase") == "ambiguous_backend_effect":
+                            raise
+                    except ConfigTransactionError:
+                        raise
+                    except Exception:
+                        pass
+
                 try:
-                    os.replace(backup_path, sync_list_path)
-                    _fsync_dir(sync_list_path.parent)
+                    tmp_restore = snapshot.sync_list_path.with_name(
+                        f".sync_list.restore.{os.getpid()}"
+                    )
+                    _write_exclusive_private_bytes(tmp_restore, original_bytes)
+                    os.replace(tmp_restore, snapshot.sync_list_path)
+                    _fsync_dir(snapshot.sync_list_path.parent)
                     if tx_state_path.exists():
                         tx_state_path.unlink()
                 except OSError as restore_exc:
@@ -258,4 +370,4 @@ class TransactionalConfigManager:
 
             return backup_path
         finally:
-            tx_lock.release()
+            op_lock.release()

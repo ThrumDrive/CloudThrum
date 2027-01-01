@@ -24,16 +24,19 @@ class RulePlanResult:
     warnings: tuple[str, ...]
     errors: tuple[str, ...]
     consequences: tuple[str, ...]
-    estimated_added_bytes: int | None
+    remote_folder_bytes: int | None
+    estimated_additional_download_bytes: int | None
+    # Backwards-compatible alias for C1/C2 callers.
+    estimated_added_bytes: int | None = None
 
 
 def validate_m2_folder_rule_path(raw_path: str) -> tuple[str | None, str]:
     """Validate and normalize a folder path into OneDrive `sync_list` `/path/` format."""
+    if raw_path.startswith("!") or raw_path.startswith("-"):
+        return None, f"Exclusion rules are not permitted in positive folder selection: {raw_path!r}"
     norm = normalize_remote_folder_path(raw_path)
     if norm == "/" or not norm.startswith("/"):
         return None, f"Cannot select root '/' directly as a selective folder rule: {raw_path!r}"
-    if norm.startswith("!") or norm.startswith("-"):
-        return None, f"Exclusion rules are not permitted in positive folder selection: {raw_path!r}"
     if ".." in norm.split("/"):
         return None, f"Path traversal ('..') is forbidden in folder rule: {raw_path!r}"
     if _UNSAFE_RULE_CHARS_RE.search(norm):
@@ -57,8 +60,11 @@ def plan_sync_rules(
     current_rules: tuple[str, ...] | list[str],
     selected_paths: set[str] | frozenset[str],
     blocked_exclusions: dict[str, str] | None = None,
+    local_available_paths: set[str] | frozenset[str] | None = None,
     expected_config_sha256: str | None = None,
     actual_config_sha256: str | None = None,
+    expected_sync_list_sha256: str | None = None,
+    actual_sync_list_sha256: str | None = None,
     expected_account_id: str | None = None,
     expected_drive_id: str | None = None,
     require_authoritative_inventory: bool = False,
@@ -70,11 +76,23 @@ def plan_sync_rules(
     warnings: list[str] = []
     consequences: list[str] = []
 
-    current_norm = sorted(
-        {normalize_remote_folder_path(r) for r in current_rules if r.strip()}
-    )
+    # Do not silently normalize or discard existing unsupported rules.
+    current_norm: list[str] = []
+    for raw_curr in current_rules:
+        if not raw_curr or not raw_curr.strip():
+            continue
+        rule, err = validate_m2_folder_rule_path(raw_curr)
+        if rule is None:
+            errors.append(
+                f"Existing sync_list contains an unsupported rule ({err}); "
+                "cannot safely modify scope automatically."
+            )
+        else:
+            current_norm.append(normalize_remote_folder_path(raw_curr))
+    current_norm = sorted(set(current_norm))
+
     selected_norm = sorted(
-        {normalize_remote_folder_path(p) for p in selected_paths if p.strip()}
+        {normalize_remote_folder_path(p) for p in selected_paths if p}
     )
 
     if (
@@ -86,9 +104,30 @@ def plan_sync_rules(
             "Configuration changed externally since this plan was prepared. "
             "Refresh and review again before applying."
         )
+    if (
+        expected_sync_list_sha256 is not None
+        and actual_sync_list_sha256 is not None
+        and expected_sync_list_sha256 != actual_sync_list_sha256
+    ):
+        errors.append(
+            "sync_list changed externally since this plan was prepared. "
+            "Refresh and review again before applying."
+        )
 
     if blocked_exclusions:
         errors.extend(blocked_exclusions.values())
+
+    if require_authoritative_inventory:
+        if not expected_account_id or not expected_drive_id:
+            errors.append(
+                "Verified account and drive identity binding is required before "
+                "authorizing consequential synchronization changes."
+            )
+        if expected_config_sha256 is None or expected_sync_list_sha256 is None:
+            errors.append(
+                "Configuration and sync_list identity digests are required before "
+                "authorizing consequential synchronization changes."
+            )
 
     if snapshot is not None:
         if expected_account_id is not None and snapshot.account_id != expected_account_id:
@@ -101,7 +140,7 @@ def plan_sync_rules(
             )
 
     if snapshot is None or not snapshot.is_complete or not snapshot.nodes:
-        if set(selected_norm) != set(current_norm):
+        if set(selected_norm) != set(current_norm) or require_authoritative_inventory:
             errors.append(
                 "Remote folder inventory is empty or unavailable; refusing to modify "
                 "existing synchronization selections."
@@ -110,10 +149,11 @@ def plan_sync_rules(
             warnings.append("Remote folder inventory is unavailable or incomplete.")
     else:
         check_now = now if now is not None else datetime.now(timezone.utc)
-        if snapshot.source_kind != "remote_live":
+        if not snapshot.is_authoritative:
             msg = (
-                f"Inventory provenance is '{snapshot.source_kind}'; live remote discovery "
-                "is required before applying changes."
+                f"Inventory provenance is '{snapshot.source_kind}' "
+                f"(identity_verified={snapshot.identity_verified}); an authenticated live "
+                "remote discovery is required before applying changes."
             )
             if require_authoritative_inventory:
                 errors.append(msg)
@@ -174,10 +214,40 @@ def plan_sync_rules(
             else:
                 warnings.append(msg)
 
+    local_avail_rules = (
+        {f"{normalize_remote_folder_path(p)}/" for p in local_available_paths}
+        if local_available_paths is not None
+        else None
+    )
+
+    remote_bytes: int | None = None
+    est_download_bytes: int | None = None
+    if snapshot is not None and additions:
+        size_by_rule = {
+            f"{normalize_remote_folder_path(n.path)}/": n.size_bytes
+            for n in snapshot.nodes
+        }
+        known_sizes = [size_by_rule.get(r) for r in additions]
+        if all(isinstance(s, int) for s in known_sizes):
+            remote_bytes = sum(s for s in known_sizes if s is not None)
+            if local_avail_rules is not None:
+                # Only estimate full download for folders not already known to exist locally.
+                est_download_bytes = sum(
+                    size_by_rule[r] or 0
+                    for r in additions
+                    if r not in local_avail_rules
+                )
+
     if additions:
-        consequences.append(
-            f"{len(additions)} folder(s) will be downloaded to your local sync folder."
-        )
+        if local_avail_rules is not None and any(r in local_avail_rules for r in additions):
+            consequences.append(
+                f"{len(additions)} folder(s) will be synchronized (some contents may already "
+                "exist locally and will be reconciled rather than re-downloaded in full)."
+            )
+        else:
+            consequences.append(
+                f"{len(additions)} folder(s) will be downloaded/reconciled in your local sync folder."
+            )
     if removals:
         consequences.append(
             f"{len(removals)} folder(s) will stop synchronizing. Remote cloud files will NOT "
@@ -190,16 +260,6 @@ def plan_sync_rules(
         )
     consequences.append("Loose files in the sync root remain excluded (sync_root_files=false).")
 
-    estimated_bytes: int | None = None
-    if snapshot is not None and additions:
-        size_by_rule = {
-            f"{normalize_remote_folder_path(n.path)}/": n.size_bytes
-            for n in snapshot.nodes
-        }
-        known_sizes = [size_by_rule.get(r) for r in additions]
-        if all(isinstance(s, int) for s in known_sizes):
-            estimated_bytes = sum(s for s in known_sizes if s is not None)
-
     return RulePlanResult(
         ok=len(errors) == 0,
         proposed_rules=proposed_rules,
@@ -210,5 +270,7 @@ def plan_sync_rules(
         warnings=tuple(warnings),
         errors=tuple(errors),
         consequences=tuple(consequences),
-        estimated_added_bytes=estimated_bytes,
+        remote_folder_bytes=remote_bytes,
+        estimated_additional_download_bytes=est_download_bytes,
+        estimated_added_bytes=remote_bytes,
     )

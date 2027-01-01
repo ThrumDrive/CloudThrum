@@ -30,6 +30,11 @@ from cloudthrum.core.selection import (
 )
 
 
+class _ClearInspector:
+    def check_competing(self) -> ProcessCheckResult:
+        return ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear")
+
+
 def _sample_snapshot(source_kind: str = "remote_live", age_minutes: int = 0) -> DiscoverySnapshot:
     now = datetime.now(timezone.utc) - timedelta(minutes=age_minutes)
     nodes = (
@@ -187,19 +192,19 @@ class M2SelectiveSyncTests(unittest.TestCase):
             self.assertTrue(plan.ok)
 
             # Default manager keeps operational mutations disabled.
-            disabled_mgr = TransactionalConfigManager()
+            disabled_mgr = TransactionalConfigManager(_ClearInspector())
             with self.assertRaises(ConfigTransactionError):
-                disabled_mgr.apply_plan(snap, plan, state_dir=state_dir, monitor_running=False)
+                disabled_mgr.apply_plan(
+                    snap, plan, state_dir=state_dir, dry_run_runner=lambda _p: True
+                )
 
-            mgr = TransactionalConfigManager(operational_mutations_enabled=True)
-            # Monitor running must block transaction.
-            with self.assertRaises(ConfigTransactionError):
-                mgr.apply_plan(snap, plan, state_dir=state_dir, monitor_running=True)
-
+            mgr = TransactionalConfigManager(
+                _ClearInspector(), operational_mutations_enabled=True
+            )
             # Dry-run failure restores original sync_list cleanly.
             with self.assertRaises(ConfigTransactionError):
                 mgr.apply_plan(
-                    snap, plan, state_dir=state_dir, monitor_running=False, dry_run_runner=lambda _p: False
+                    snap, plan, state_dir=state_dir, dry_run_runner=lambda _p: False
                 )
             self.assertEqual(
                 (conf_dir / "sync_list").read_text(encoding="utf-8"),
@@ -209,14 +214,16 @@ class M2SelectiveSyncTests(unittest.TestCase):
             # Successful synthetic transaction creates backup and replaces sync_list.
             snap2 = capture_config_snapshot(conf_dir)
             backup = mgr.apply_plan(
-                snap2, plan, state_dir=state_dir, monitor_running=False, dry_run_runner=lambda _p: True
+                snap2, plan, state_dir=state_dir, dry_run_runner=lambda _p: True
             )
             self.assertTrue(backup.is_file())
             self.assertIn("/Projects 2027/", (conf_dir / "sync_list").read_text("utf-8"))
 
             # External modification detection blocks stale snapshot.
             with self.assertRaises(ConfigTransactionError):
-                mgr.apply_plan(snap2, plan, state_dir=state_dir, monitor_running=False)
+                mgr.apply_plan(
+                    snap2, plan, state_dir=state_dir, dry_run_runner=lambda _p: True
+                )
 
     def test_discovery_rejects_untrusted_hosts_cycles_duplicates_and_bad_metadata(self) -> None:
         # Untrusted host in @odata.nextLink must be rejected.
@@ -256,7 +263,7 @@ class M2SelectiveSyncTests(unittest.TestCase):
                 return {"value": [{"id": "id/with?special", "name": "Docs", "folder": {"childCount": 1}}]}
             return {"value": []}
 
-        enc_snap = PaginatedGraphDiscoveryAdapter(_fetcher, account_id="acct-1", drive_id="drv-1").discover_folders()
+        enc_snap = PaginatedGraphDiscoveryAdapter(_fetcher, verified_account_id="acct-1", verified_drive_id="drv-1", identity_verified=True).discover_folders()
         self.assertEqual(enc_snap.account_id, "acct-1")
         self.assertTrue(any("id%2Fwith%3Fspecial" in u for u in seen_urls))
 
@@ -309,6 +316,10 @@ class M2SelectiveSyncTests(unittest.TestCase):
         self.assertTrue(any("account" in e.lower() for e in plan_case.errors))
 
     def test_interrupted_transaction_recovery_and_competing_process_block(self) -> None:
+        class _ClearInspector:
+            def check_competing(self) -> ProcessCheckResult:
+                return ProcessCheckResult(ProcessCheckStatus.CLEAR, "clear")
+
         class _BusyInspector:
             def check_competing(self) -> ProcessCheckResult:
                 return ProcessCheckResult(ProcessCheckStatus.COMPETING_FOUND, "busy", (99,))
@@ -332,17 +343,31 @@ class M2SelectiveSyncTests(unittest.TestCase):
                 process_inspector=_BusyInspector(),
             )
             with self.assertRaises(ConfigTransactionError):
-                busy_mgr.apply_plan(snap, plan, state_dir=state_dir)
+                busy_mgr.apply_plan(
+                    snap, plan, state_dir=state_dir, dry_run_runner=lambda _p: True
+                )
 
-            # Simulate interrupted transaction with leftover tx-state.json & backup.
-            backup = conf_dir / "sync_list.bak.test"
+            # Simulate interrupted transaction with leftover tx-state.json & derived backup.
+            tx_id = "20270101T120000Z-abcd1234"
+            backup = state_dir / f"sync_list.bak.{tx_id}"
             backup.write_text("/Googlebook-Sync-Test/\n", encoding="utf-8")
             (conf_dir / "sync_list").write_text("/Corrupted/\n", encoding="utf-8")
+            import hashlib, json as _json
+            prop_sha = hashlib.sha256(b"/Corrupted/\n").hexdigest()
             (state_dir / "tx-state.json").write_text(
-                f'{{"phase": "backup_created", "backup_path": "{backup}", "sync_list_sha256": "{snap.sync_list_sha256}"}}',
+                _json.dumps(
+                    {
+                        "tx_id": tx_id,
+                        "phase": "backup_created",
+                        "original_sync_list_sha256": snap.sync_list_sha256,
+                        "proposed_sync_list_sha256": prop_sha,
+                    }
+                ),
                 encoding="utf-8",
             )
-            mgr = TransactionalConfigManager(operational_mutations_enabled=True)
+            mgr = TransactionalConfigManager(
+                _ClearInspector(), operational_mutations_enabled=True
+            )
             outcome = mgr.recover_interrupted_transaction(conf_dir, state_dir)
             self.assertTrue(outcome.recovered)
             self.assertTrue(outcome.config_restored)
