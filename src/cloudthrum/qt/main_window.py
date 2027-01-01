@@ -129,6 +129,17 @@ class CloudThrumWindow(QWidget):
         self.stop_button.clicked.connect(self.stop_monitoring)
         buttons.addWidget(self.stop_button)
 
+        self.manage_folders_button = QPushButton("Manage folders...")
+        self.manage_folders_button.setAccessibleName("Manage folders")
+        self.manage_folders_button.setAccessibleDescription(
+            "Browse and preview selective folder synchronization rules."
+        )
+        self.manage_folders_button.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.manage_folders_button.clicked.connect(self.open_folder_manager)
+        buttons.addWidget(self.manage_folders_button)
+
         layout.addLayout(buttons)
 
         activity_label = QLabel("Synchronization activity")
@@ -255,6 +266,18 @@ class CloudThrumWindow(QWidget):
             QMessageBox.StandardButton.No,
         )
         return answer == QMessageBox.StandardButton.Yes
+
+    def open_folder_manager(self) -> None:
+        """Open the M2 selective-synchronization preview dialog."""
+        from cloudthrum.qt.selective_sync_dialog import SelectiveSyncDialog
+
+        dialog = SelectiveSyncDialog(
+            discovery_provider=None,
+            current_rules=(),
+            operational_apply_enabled=False,
+            parent=self,
+        )
+        dialog.exec()
 
     def request_quit(self) -> None:
         """Route controllable quit requests through async stop/close coordination."""
