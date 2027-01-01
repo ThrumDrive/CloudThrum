@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import secrets
+import stat
 import threading
 import urllib.error
 import urllib.parse
@@ -16,17 +17,19 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from cloudthrum.core._fs_safety import open_private_regular_file, validate_private_directory
+from cloudthrum.core._fs_safety import validate_private_directory
 from cloudthrum.core.logging_utils import sanitize_log_line
 
 _TRUSTED_AUTH_HOST = "login.microsoftonline.com"
 _TRUSTED_GRAPH_HOST = "graph.microsoft.com"
 _MIN_READONLY_SCOPES = ("Files.Read", "User.Read", "offline_access")
+_REQUIRED_SCOPES = frozenset({"Files.Read", "User.Read"})
+_ALLOWED_SCOPES = frozenset({"Files.Read", "User.Read", "offline_access", "openid", "profile"})
 _MAX_AUTH_RESPONSE_BYTES = 1024 * 1024
 
 
 class AuthError(RuntimeError):
-    """Raised when Microsoft Graph authentication or verification fails."""
+    """Raised when Microsoft Graph authentication, validation, or persistence fails."""
 
 
 class AuthCancelledError(AuthError):
@@ -69,8 +72,26 @@ class GraphTokenBundle:
         return check >= (self.expires_at - timedelta(seconds=skew_seconds))
 
 
+def resolve_graph_client_id(state_dir: Path | None = None) -> str | None:
+    """Resolve public-client `client_id` from env or private config without code edits."""
+    env_id = os.environ.get("CLOUDTHRUM_GRAPH_CLIENT_ID", "").strip()
+    if env_id:
+        return env_id
+    if state_dir is not None:
+        cfg_file = state_dir / "graph-client.json"
+        if cfg_file.is_file() and not cfg_file.is_symlink():
+            try:
+                data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                cid = str(data.get("client_id", "")).strip()
+                if cid:
+                    return cid
+            except Exception:
+                return None
+    return None
+
+
 def generate_pkce_challenge(
-    redirect_uri: str = "http://localhost:8765/callback",
+    redirect_uri: str = "http://127.0.0.1:8765/callback",
 ) -> PkceChallenge:
     """Generate a cryptographic PKCE S256 challenge and state without client secrets."""
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
@@ -170,8 +191,66 @@ def default_https_json_request(
     return parsed_json
 
 
+def validate_granted_scopes(scope_str: str) -> tuple[str, ...]:
+    """Validate that granted scopes include required read-only scopes and nothing broader."""
+    granted = tuple(s for s in scope_str.split() if s)
+    granted_set = set(granted)
+    missing = _REQUIRED_SCOPES - granted_set
+    if missing:
+        raise AuthError(
+            f"Missing required read-only Graph permissions: {sorted(missing)}"
+        )
+    excessive = granted_set - _ALLOWED_SCOPES
+    if excessive:
+        raise AuthError(
+            f"Refusing unexpectedly broad Graph permissions: {sorted(excessive)}"
+        )
+    return granted
+
+
+def parse_token_response(
+    resp: dict,
+    fallback_refresh: str = "",
+) -> tuple[str, str, int, tuple[str, ...]]:
+    """Strictly validate an OAuth token response before identity verification."""
+    if not isinstance(resp, dict):
+        raise AuthError("Token response must be a JSON object.")
+    access_token = resp.get("access_token")
+    refresh_token = resp.get("refresh_token") or fallback_refresh
+    expires_in = resp.get("expires_in")
+    scope_raw = resp.get("scope")
+    token_type = resp.get("token_type", "Bearer")
+
+    if not isinstance(access_token, str) or not access_token:
+        raise AuthError("Token response missing valid access_token.")
+    if not isinstance(refresh_token, str) or not refresh_token:
+        raise AuthError("Token response missing valid refresh_token.")
+    if not isinstance(expires_in, int) or isinstance(expires_in, bool) or expires_in <= 0:
+        raise AuthError("Token response contains invalid expires_in.")
+    if not isinstance(token_type, str) or token_type.lower() != "bearer":
+        raise AuthError("Token response has unsupported token_type.")
+    if not isinstance(scope_raw, str) or not scope_raw.strip():
+        raise AuthError("Token response missing granted 'scope' field.")
+
+    granted = validate_granted_scopes(scope_raw)
+    return access_token, refresh_token, expires_in, granted
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dfd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
 class PrivateTokenStore:
-    """Private `0o600` storage for CloudThrum's read-only Graph token bundle."""
+    """Atomic, private `0o600` storage for CloudThrum's read-only Graph token bundle."""
 
     def __init__(self, state_dir: Path) -> None:
         self._state_dir = state_dir
@@ -181,8 +260,23 @@ class PrivateTokenStore:
     def token_file(self) -> Path:
         return self._token_file
 
+    def _cleanup_stale_temps(self) -> None:
+        if not self._state_dir.is_dir():
+            return
+        for item in self._state_dir.iterdir():
+            if item.name.startswith(".graph-discovery-auth.tmp.") and item.is_file():
+                try:
+                    item.unlink()
+                except OSError:
+                    pass
+
     def save(self, bundle: GraphTokenBundle) -> None:
+        """Atomically persist token bundle via temp file, fsync, and os.replace."""
         validate_private_directory(self._state_dir)
+        self._cleanup_stale_temps()
+        if self._token_file.is_symlink():
+            raise AuthError(f"Refusing symlink token store: {self._token_file}")
+
         payload = {
             "access_token": bundle.access_token,
             "refresh_token": bundle.refresh_token,
@@ -195,22 +289,50 @@ class PrivateTokenStore:
                 "drive_type": bundle.identity.drive_type,
             },
         }
-        fd = open_private_regular_file(
-            self._token_file, os.O_WRONLY | os.O_TRUNC, "Graph token store"
-        )
+        tmp_path = self._state_dir / f".graph-discovery-auth.tmp.{os.getpid()}"
+        if tmp_path.exists() or tmp_path.is_symlink():
+            tmp_path.unlink()
+
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_path, flags, 0o600)
         try:
+            os.fchmod(fd, 0o600)
             data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
             written = 0
             while written < len(data):
                 written += os.write(fd, data[written:])
             os.fsync(fd)
-        finally:
+        except Exception:
             os.close(fd)
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+
+        os.replace(tmp_path, self._token_file)
+        _fsync_dir(self._state_dir)
 
     def load(self) -> GraphTokenBundle | None:
+        """Load and strictly validate stored Graph token bundle."""
+        self._cleanup_stale_temps()
         if not self._token_file.exists() and not self._token_file.is_symlink():
             return None
-        fd = open_private_regular_file(self._token_file, os.O_RDONLY, "Graph token store")
+
+        lst = os.lstat(self._token_file)
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+            raise AuthError("Unsafe token store file type or hardlink.")
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        if uid is not None and lst.st_uid != uid:
+            raise AuthError("Unsafe UID on Graph token store.")
+        if lst.st_size > _MAX_AUTH_RESPONSE_BYTES:
+            raise AuthError("Stored Graph token file exceeds safe size.")
+
+        flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
+        fd = os.open(self._token_file, flags)
         try:
             raw = os.read(fd, _MAX_AUTH_RESPONSE_BYTES + 1)
             if len(raw) > _MAX_AUTH_RESPONSE_BYTES:
@@ -221,12 +343,27 @@ class PrivateTokenStore:
         finally:
             os.close(fd)
 
+        if not isinstance(data, dict):
+            raise AuthError("Malformed Graph token store root object.")
+        required = {"access_token", "refresh_token", "expires_at", "scope", "identity"}
+        if not required.issubset(data.keys()):
+            raise AuthError("Graph token store missing required fields.")
         ident = data["identity"]
+        if not isinstance(ident, dict) or not {"account_id", "drive_id", "user_principal_name"}.issubset(ident.keys()):
+            raise AuthError("Graph token store missing identity fields.")
+        if not isinstance(data["scope"], list):
+            raise AuthError("Graph token store 'scope' must be a list.")
+
+        try:
+            expires_at = datetime.fromisoformat(str(data["expires_at"]))
+        except ValueError as exc:
+            raise AuthError("Graph token store has invalid expires_at.") from exc
+
         return GraphTokenBundle(
             access_token=str(data["access_token"]),
             refresh_token=str(data["refresh_token"]),
-            expires_at=datetime.fromisoformat(data["expires_at"]),
-            scope=tuple(data["scope"]),
+            expires_at=expires_at,
+            scope=tuple(str(s) for s in data["scope"]),
             identity=VerifiedAccountIdentity(
                 account_id=str(ident["account_id"]),
                 drive_id=str(ident["drive_id"]),
@@ -236,12 +373,14 @@ class PrivateTokenStore:
         )
 
     def clear(self) -> None:
+        self._cleanup_stale_temps()
         if self._token_file.is_symlink() or self._token_file.is_file():
             self._token_file.unlink()
+            _fsync_dir(self._state_dir)
 
 
 class GraphAuthManager:
-    """Manages PKCE token exchange, refresh, disconnect, and Graph identity verification."""
+    """Serialized PKCE auth, identity/scope verification, refresh, and disconnect."""
 
     def __init__(
         self,
@@ -252,6 +391,8 @@ class GraphAuthManager:
         self._client_id = client_id.strip()
         self._store = token_store
         self._http = http_requester
+        self._lock = threading.RLock()
+        self._auth_generation = 0
 
     def verify_authenticated_identity(self, access_token: str) -> VerifiedAccountIdentity:
         """Query Graph `/me` and `/me/drive` to establish verified account/drive identity."""
@@ -287,7 +428,11 @@ class GraphAuthManager:
         returned_state: str,
         cancel_event: threading.Event | None = None,
     ) -> GraphTokenBundle:
-        """Exchange an authorization code with PKCE and verify Graph account identity."""
+        """Exchange code with PKCE, verify scope & identity, then persist atomically."""
+        with self._lock:
+            self._auth_generation += 1
+            flow_gen = self._auth_generation
+
         if cancel_event is not None and cancel_event.is_set():
             raise AuthCancelledError("Authentication was cancelled.")
         if returned_state != pkce.state:
@@ -308,7 +453,23 @@ class GraphAuthManager:
                 "scope": " ".join(_MIN_READONLY_SCOPES),
             },
         )
-        return self._bundle_from_token_response(resp, cancel_event=cancel_event)
+        access_token, refresh_token, expires_in, granted = parse_token_response(resp)
+        identity = self.verify_authenticated_identity(access_token)
+
+        bundle = GraphTokenBundle(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in),
+            scope=granted,
+            identity=identity,
+        )
+        with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AuthCancelledError("Authentication was cancelled before persistence.")
+            if flow_gen != self._auth_generation:
+                raise AuthCancelledError("Stale authentication flow fenced before persistence.")
+            self._store.save(bundle)
+        return bundle
 
     def refresh_if_needed(
         self,
@@ -316,7 +477,10 @@ class GraphAuthManager:
         cancel_event: threading.Event | None = None,
         now: datetime | None = None,
     ) -> GraphTokenBundle:
-        """Refresh expired access token and re-verify Graph account/drive identity."""
+        """Refresh expired token, verify identity & scope, then persist atomically."""
+        with self._lock:
+            flow_gen = self._auth_generation
+
         if cancel_event is not None and cancel_event.is_set():
             raise AuthCancelledError("Token refresh cancelled.")
         if not bundle.is_expired(now=now):
@@ -335,49 +499,49 @@ class GraphAuthManager:
                 "scope": " ".join(_MIN_READONLY_SCOPES),
             },
         )
-        refreshed = self._bundle_from_token_response(
-            resp, fallback_refresh=bundle.refresh_token, cancel_event=cancel_event
+        access_token, refresh_token, expires_in, granted = parse_token_response(
+            resp, fallback_refresh=bundle.refresh_token
         )
+        identity = self.verify_authenticated_identity(access_token)
+
         if (
-            refreshed.identity.account_id != bundle.identity.account_id
-            or refreshed.identity.drive_id != bundle.identity.drive_id
+            identity.account_id != bundle.identity.account_id
+            or identity.drive_id != bundle.identity.drive_id
         ):
             raise AuthError(
                 "Authenticated Microsoft account or drive changed during token refresh."
             )
-        return refreshed
 
-    def disconnect(self) -> None:
-        """Disconnect Graph discovery account by clearing stored tokens."""
-        self._store.clear()
-
-    def _bundle_from_token_response(
-        self,
-        resp: dict,
-        fallback_refresh: str = "",
-        cancel_event: threading.Event | None = None,
-    ) -> GraphTokenBundle:
-        if cancel_event is not None and cancel_event.is_set():
-            raise AuthCancelledError("Authentication was cancelled.")
-        access_token = resp.get("access_token")
-        refresh_token = resp.get("refresh_token") or fallback_refresh
-        expires_in = resp.get("expires_in", 3600)
-        if not isinstance(access_token, str) or not access_token:
-            raise AuthError("Token response missing access_token.")
-        if not isinstance(expires_in, int) or expires_in <= 0:
-            raise AuthError("Token response contains invalid expires_in.")
-
-        identity = self.verify_authenticated_identity(access_token)
-        scope_str = str(resp.get("scope", " ".join(_MIN_READONLY_SCOPES)))
-        bundle = GraphTokenBundle(
+        refreshed = GraphTokenBundle(
             access_token=access_token,
-            refresh_token=str(refresh_token),
+            refresh_token=refresh_token,
             expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in),
-            scope=tuple(scope_str.split()),
+            scope=granted,
             identity=identity,
         )
-        self._store.save(bundle)
-        return bundle
+        with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AuthCancelledError("Token refresh cancelled before persistence.")
+            if flow_gen != self._auth_generation:
+                raise AuthCancelledError(
+                    "Refresh fenced because account was disconnected or re-authorized."
+                )
+            self._store.save(refreshed)
+        return refreshed
+
+    def get_access_token(self) -> str:
+        """Return a valid access token from the private store, refreshing if needed."""
+        bundle = self._store.load()
+        if bundle is None:
+            raise AuthError("Not connected to Microsoft Graph; sign in first.")
+        refreshed = self.refresh_if_needed(bundle)
+        return refreshed.access_token
+
+    def disconnect(self) -> None:
+        """Invalidate any in-flight refresh/auth flows and clear stored tokens."""
+        with self._lock:
+            self._auth_generation += 1
+            self._store.clear()
 
 
 def reconcile_graph_identity_with_profile(
@@ -385,14 +549,14 @@ def reconcile_graph_identity_with_profile(
     expected_account_id: str | None,
     expected_drive_id: str | None,
 ) -> tuple[bool, str]:
-    """Reconcile Graph identity against expected profile identity evidence."""
+    """Reconcile Graph identity against independently verified profile identity."""
     if verified is None:
         return False, "No verified Microsoft Graph account identity is available."
     if not expected_account_id or not expected_drive_id:
         return (
             False,
-            "Profile account_id and drive_id are not bound; operational changes "
-            "cannot be authorized without independent profile identity evidence.",
+            "Unbound: backend drive identity is not independently verified; "
+            "read-only discovery is permitted, but rule application is disabled.",
         )
     if verified.account_id != expected_account_id:
         return False, "Authenticated Microsoft account does not match the active profile."

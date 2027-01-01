@@ -140,6 +140,86 @@ class M2DialogTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_interactive_oauth_discovery_and_disconnect_workflow(self) -> None:
+        import tempfile
+        import urllib.request
+        from pathlib import Path
+        from PyQt6.QtWidgets import QApplication
+        from cloudthrum.core.graph_auth import GraphAuthManager, PrivateTokenStore
+        from cloudthrum.qt.selective_sync_dialog import SelectiveSyncDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir()
+            store = PrivateTokenStore(state_dir)
+            auth_mgr = GraphAuthManager(
+                client_id="synthetic-client-id",
+                token_store=store,
+                http_requester=lambda _m, u, **_kw: (
+                    {
+                        "access_token": "tok-qt",
+                        "refresh_token": "ref-qt",
+                        "expires_in": 3600,
+                        "scope": "User.Read Files.Read offline_access",
+                    }
+                    if u.endswith("/token")
+                    else {"id": "acc-qt", "userPrincipalName": "qt@example.com"}
+                    if u.endswith("/me")
+                    else {"id": "drv-qt", "driveType": "personal"}
+                ),
+            )
+
+            class _FakeTransport:
+                def __init__(self, _token_fn) -> None:
+                    pass
+
+                def fetch_page(self, _url: str, **_kw):
+                    return {
+                        "value": [
+                            {"id": "f1", "name": "Documents", "folder": {"childCount": 0}},
+                        ]
+                    }
+
+            opened_urls: list[str] = []
+
+            def _simulate_browser(url: str) -> bool:
+                opened_urls.append(url)
+                from urllib.parse import parse_qs, urlparse
+
+                qs = parse_qs(urlparse(url).query)
+                redirect_uri = qs["redirect_uri"][0]
+                state = qs["state"][0]
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                opener.open(f"{redirect_uri}?code=qt-code&state={state}", timeout=2.0).read()
+                return True
+
+            dialog = SelectiveSyncDialog(
+                current_rules=("/Documents",),
+                state_dir=state_dir,
+                auth_manager=auth_mgr,
+                client_id="synthetic-client-id",
+                url_opener=_simulate_browser,
+                transport_factory=_FakeTransport,
+            )
+            try:
+                dialog.connect_microsoft_account()
+                deadline = 0
+                while dialog.tree.topLevelItemCount() == 0 and deadline < 50:
+                    app.processEvents()
+                    deadline += 1
+                self.assertEqual(len(opened_urls), 1)
+                self.assertIn("qt@example.com", dialog.account_label.text())
+                self.assertIn("drv-qt", dialog.account_label.text())
+                self.assertIsNotNone(store.load())
+
+                dialog.disconnect_microsoft_account()
+                self.assertIsNone(store.load())
+                self.assertIn("Not connected", dialog.account_label.text())
+                self.assertIn("/Documents", dialog.preview_box.toPlainText())
+            finally:
+                dialog.close()
+
 
 if __name__ == "__main__":
     unittest.main()

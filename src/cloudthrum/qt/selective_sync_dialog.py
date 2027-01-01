@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
+from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QCloseEvent
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QCloseEvent, QDesktopServices
 from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -25,7 +27,24 @@ from PyQt6.QtWidgets import (
 from cloudthrum.core.discovery import (
     DiscoveryCancelledError,
     DiscoverySnapshot,
+    PaginatedGraphDiscoveryAdapter,
     RemoteFolderDiscoveryProvider,
+    UrllibGraphTransport,
+)
+from cloudthrum.core.graph_auth import (
+    AuthError,
+    GraphAuthManager,
+    PkceChallenge,
+    PrivateTokenStore,
+    VerifiedAccountIdentity,
+    build_authorize_url,
+    generate_pkce_challenge,
+    resolve_graph_client_id,
+)
+from cloudthrum.core.oauth_callback import LoopbackOAuthListener
+from cloudthrum.core.profile_identity import (
+    IdentityTrustLevel,
+    evaluate_profile_identity_status,
 )
 from cloudthrum.core.rule_planner import RulePlanResult, plan_sync_rules
 from cloudthrum.core.selection import (
@@ -69,6 +88,7 @@ class SelectiveSyncDialog(QDialog):
 
     _discovery_done = pyqtSignal(int, object, str)
     _discovery_progress = pyqtSignal(int, int)
+    _auth_done = pyqtSignal(int, object, str)
 
     def __init__(
         self,
@@ -76,12 +96,39 @@ class SelectiveSyncDialog(QDialog):
         current_rules: tuple[str, ...] = (),
         local_available_paths: tuple[str, ...] | None = None,
         operational_apply_enabled: bool = False,
+        state_dir: Path | None = None,
+        auth_manager: GraphAuthManager | None = None,
+        client_id: str | None = None,
+        url_opener: Callable[[str], bool] | None = None,
+        listener_factory: Callable[[str], LoopbackOAuthListener] | None = None,
+        transport_factory: Callable[[Callable[[], str]], UrllibGraphTransport] | None = None,
+        backend_drive_id: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._provider = discovery_provider
+        self._injected_provider = discovery_provider is not None
         self._current_rules = current_rules
         self._operational_apply_enabled = operational_apply_enabled
+        self._state_dir = state_dir
+        self._client_id = client_id or resolve_graph_client_id(state_dir)
+        self._auth_manager = auth_manager
+        if self._auth_manager is None and state_dir is not None and self._client_id:
+            self._auth_manager = GraphAuthManager(
+                client_id=self._client_id,
+                token_store=PrivateTokenStore(state_dir),
+            )
+        self._url_opener = url_opener or (lambda url: QDesktopServices.openUrl(QUrl(url)))
+        self._listener_factory = listener_factory or (
+            lambda expected_state: LoopbackOAuthListener(
+                expected_state=expected_state,
+                port=0,
+            )
+        )
+        self._transport_factory = transport_factory or (
+            lambda token_fn: UrllibGraphTransport(access_token_provider=token_fn)
+        )
+        self._backend_drive_id = backend_drive_id
         self._model = FolderSelectionModel(
             snapshot=None,
             current_sync_paths=set(current_rules),
@@ -93,14 +140,18 @@ class SelectiveSyncDialog(QDialog):
         self._suppress_item_changed = False
         self._closed = False
         self._discovery_generation = 0
+        self._auth_generation = 0
         self._cancel_event: threading.Event | None = None
+        self._auth_cancel_event: threading.Event | None = None
+        self._active_listener: LoopbackOAuthListener | None = None
         self._executor = ThreadPoolExecutor(
-            max_workers=1,
+            max_workers=2,
             thread_name_prefix="cloudthrum-m2-discovery",
         )
 
         self._discovery_done.connect(self._handle_discovery_done)
         self._discovery_progress.connect(self._handle_discovery_progress)
+        self._auth_done.connect(self._handle_auth_done)
         self._workflow_stage = (
             WorkflowStage.SYNC_ACCOUNT_CONNECTED
             if self._provider is not None
@@ -131,6 +182,26 @@ class SelectiveSyncDialog(QDialog):
         self.source_label.setObjectName("subtitle")
         self.source_label.setWordWrap(True)
         layout.addWidget(self.source_label)
+
+        auth_bar = QHBoxLayout()
+        self.account_label = QLabel("Microsoft Graph discovery: Not connected")
+        self.account_label.setWordWrap(True)
+        auth_bar.addWidget(self.account_label, 1)
+
+        self.connect_button = QPushButton("Connect Microsoft account")
+        self.connect_button.clicked.connect(self.connect_microsoft_account)
+        auth_bar.addWidget(self.connect_button)
+
+        self.cancel_auth_button = QPushButton("Cancel sign-in")
+        self.cancel_auth_button.setEnabled(False)
+        self.cancel_auth_button.clicked.connect(self.cancel_authentication)
+        auth_bar.addWidget(self.cancel_auth_button)
+
+        self.disconnect_button = QPushButton("Disconnect")
+        self.disconnect_button.setEnabled(False)
+        self.disconnect_button.clicked.connect(self.disconnect_microsoft_account)
+        auth_bar.addWidget(self.disconnect_button)
+        layout.addLayout(auth_bar)
 
         top_bar = QHBoxLayout()
         self.search_input = QLineEdit()
@@ -186,7 +257,176 @@ class SelectiveSyncDialog(QDialog):
         if self._provider is not None:
             self.refresh_folders()
         else:
+            self._sync_auth_ui(None)
             self._update_preview()
+
+    def _sync_auth_ui(self, identity: VerifiedAccountIdentity | None) -> None:
+        if identity is None:
+            self.account_label.setText(
+                "Microsoft Graph discovery: Not connected (current sync rules remain inspectable)"
+            )
+            self.disconnect_button.setEnabled(False)
+            self.refresh_button.setEnabled(self._provider is not None)
+            return
+        status = evaluate_profile_identity_status(
+            graph_identity=identity,
+            backend_drive_id=self._backend_drive_id,
+            backend_trust=(
+                IdentityTrustLevel.BACKEND_VERIFIED
+                if self._backend_drive_id
+                else IdentityTrustLevel.UNBOUND
+            ),
+        )
+        who = identity.user_principal_name or identity.display_name or identity.account_id
+        self.account_label.setText(
+            f"Connected: {who} | Drive: {identity.drive_id} | {status.summary}"
+        )
+        self.disconnect_button.setEnabled(True)
+        self.refresh_button.setEnabled(True)
+
+    def connect_microsoft_account(self) -> None:
+        """Start interactive browser PKCE authorization with loopback callback."""
+        if self._closed:
+            return
+        if self._auth_manager is None:
+            client_id = self._client_id or resolve_graph_client_id(self._state_dir)
+            if not client_id or self._state_dir is None:
+                self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
+                self.source_label.setText(
+                    "Set CLOUDTHRUM_GRAPH_CLIENT_ID (or graph-client-id.txt) with your "
+                    "registered Microsoft Entra public-client ID to sign in."
+                )
+                return
+            self._client_id = client_id
+            self._auth_manager = GraphAuthManager(
+                client_id=client_id,
+                token_store=PrivateTokenStore(self._state_dir),
+            )
+
+        if self._auth_cancel_event is not None:
+            self._auth_cancel_event.set()
+        self._auth_generation += 1
+        generation = self._auth_generation
+        cancel_event = threading.Event()
+        self._auth_cancel_event = cancel_event
+
+        pkce_probe = generate_pkce_challenge(redirect_uri="http://127.0.0.1/callback")
+        listener = self._listener_factory(pkce_probe.state)
+        self._active_listener = listener
+        try:
+            listener.start()
+            redirect_uri = listener.redirect_uri
+        except Exception as exc:
+            self._active_listener = None
+            self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
+            self.source_label.setText(f"Unable to start loopback sign-in listener: {exc}")
+            return
+
+        pkce = PkceChallenge(
+            code_verifier=pkce_probe.code_verifier,
+            code_challenge=pkce_probe.code_challenge,
+            state=pkce_probe.state,
+            redirect_uri=redirect_uri,
+        )
+        client_id_val = self._client_id or self._auth_manager._client_id
+        auth_url = build_authorize_url(client_id=client_id_val, pkce=pkce)
+        self.set_workflow_stage(WorkflowStage.AUTH_IN_PROGRESS)
+        self.source_label.setText(
+            "Complete read-only sign-in in your browser. Your OneDrive sync account stays connected."
+        )
+        self.connect_button.setEnabled(False)
+        self.cancel_auth_button.setEnabled(True)
+
+        if not self._url_opener(auth_url):
+            listener.stop()
+            self._active_listener = None
+            self.connect_button.setEnabled(True)
+            self.cancel_auth_button.setEnabled(False)
+            self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
+            self.source_label.setText("Could not open system browser for sign-in.")
+            return
+
+        auth_manager = self._auth_manager
+
+        def _auth_worker() -> None:
+            try:
+                cb = listener.wait_for_callback(
+                    timeout_seconds=180.0,
+                    cancel_event=cancel_event,
+                )
+                if cb.error:
+                    raise AuthError(f"Authorization denied or failed: {cb.error}")
+                if not cb.code:
+                    raise AuthError("Authorization callback did not include a code.")
+                bundle = auth_manager.exchange_code_with_pkce(
+                    code=cb.code,
+                    pkce=pkce,
+                    returned_state=cb.state or "",
+                    cancel_event=cancel_event,
+                )
+                self._auth_done.emit(generation, bundle.identity, "")
+            except Exception as exc:
+                self._auth_done.emit(generation, None, str(exc))
+            finally:
+                listener.stop()
+
+        self._executor.submit(_auth_worker)
+
+    def cancel_authentication(self) -> None:
+        """Cancel in-flight interactive OAuth authorization."""
+        self._auth_generation += 1
+        if self._auth_cancel_event is not None:
+            self._auth_cancel_event.set()
+            self._auth_cancel_event = None
+        if self._active_listener is not None:
+            self._active_listener.stop()
+            self._active_listener = None
+        self.connect_button.setEnabled(True)
+        self.cancel_auth_button.setEnabled(False)
+        self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
+        self.source_label.setText("Microsoft account sign-in cancelled.")
+
+    def disconnect_microsoft_account(self) -> None:
+        """Disconnect Graph discovery credentials without touching OneDrive sync config."""
+        self.cancel_authentication()
+        self.cancel_discovery()
+        if self._auth_manager is not None:
+            self._auth_manager.disconnect()
+        if not self._injected_provider:
+            self._provider = None
+        self._sync_auth_ui(None)
+        self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
+        self.source_label.setText(
+            "Disconnected read-only Graph discovery. Existing OneDrive sync rules are unchanged."
+        )
+        self._update_preview()
+
+    def _handle_auth_done(
+        self, generation: int, identity: VerifiedAccountIdentity | None, error: str
+    ) -> None:
+        if self._closed or generation != self._auth_generation:
+            return
+        self._auth_cancel_event = None
+        self._active_listener = None
+        self.connect_button.setEnabled(True)
+        self.cancel_auth_button.setEnabled(False)
+        if identity is None:
+            self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
+            self.source_label.setText(error or "Microsoft account sign-in failed.")
+            return
+
+        if not self._injected_provider and self._auth_manager is not None:
+            auth_mgr = self._auth_manager
+            transport = self._transport_factory(auth_mgr.get_access_token)
+            self._provider = PaginatedGraphDiscoveryAdapter(
+                page_fetcher=transport.fetch_page,
+                verified_account_id=identity.account_id,
+                verified_drive_id=identity.drive_id,
+                identity_verified=True,
+            )
+        self._sync_auth_ui(identity)
+        self.set_workflow_stage(WorkflowStage.ACCOUNT_VERIFICATION)
+        self.refresh_folders()
 
     def set_workflow_stage(self, stage: WorkflowStage) -> None:
         """Update the user-facing workflow stage banner."""
@@ -414,8 +654,16 @@ class SelectiveSyncDialog(QDialog):
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closed = True
         self._discovery_generation += 1
+        self._auth_generation += 1
         if self._cancel_event is not None:
             self._cancel_event.set()
             self._cancel_event = None
+        if self._auth_cancel_event is not None:
+            self._auth_cancel_event.set()
+            self._auth_cancel_event = None
+        if self._active_listener is not None:
+            self._active_listener.stop()
+            self._active_listener = None
         self._executor.shutdown(wait=False, cancel_futures=True)
+        super().closeEvent(event)
         super().closeEvent(event)

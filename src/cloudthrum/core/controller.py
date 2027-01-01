@@ -94,11 +94,6 @@ class MonitorController:
         return tx_file.exists() or tx_file.is_symlink()
 
     def _acquire_op_lock_or_fail(self) -> str | None:
-        if self._has_unresolved_transaction():
-            return (
-                "An unresolved configuration transaction exists; recover it "
-                "before starting synchronization."
-            )
         try:
             if not self._op_lock.acquire():
                 return (
@@ -107,6 +102,12 @@ class MonitorController:
                 )
         except LockAcquisitionError as exc:
             return f"Unable to acquire profile exclusion lock: {exc}"
+        if self._has_unresolved_transaction():
+            self._op_lock.release()
+            return (
+                "An unresolved configuration transaction exists; recover it "
+                "before starting synchronization."
+            )
         return None
 
     def run_preflight_checks(self) -> PreflightResult:
@@ -151,6 +152,32 @@ class MonitorController:
             self._state_machine.on_start_failed(preflight.reason)
             self._op_lock.release()
             self._emit_line(preflight.reason)
+            self._notify_state()
+            return False
+
+        if self._has_unresolved_transaction():
+            reason = (
+                "An unresolved configuration transaction exists; recover it "
+                "before starting synchronization."
+            )
+            self._state_machine.on_start_failed(reason)
+            self._op_lock.release()
+            self._emit_line(reason)
+            self._notify_state()
+            return False
+
+        cfg_file = self.profile.config_dir / "config"
+        sl_file = self.profile.config_dir / "sync_list"
+        if (
+            not cfg_file.exists()
+            or cfg_file.is_symlink()
+            or not sl_file.exists()
+            or sl_file.is_symlink()
+        ):
+            reason = "Profile configuration files changed or became unsafe during preflight."
+            self._state_machine.on_start_failed(reason)
+            self._op_lock.release()
+            self._emit_line(reason)
             self._notify_state()
             return False
 

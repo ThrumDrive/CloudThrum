@@ -135,7 +135,7 @@ class M2C3AuthAndWorkflowTests(unittest.TestCase):
                 "cid",
                 store,
                 http_requester=lambda _m, u, **_kw: (
-                    {"access_token": "t", "refresh_token": "r", "expires_in": 3600}
+                    {"access_token": "t", "refresh_token": "r", "expires_in": 3600, "scope": "User.Read Files.Read offline_access"}
                     if u.endswith("/token")
                     else {"id": "a1", "userPrincipalName": "u@e"}
                     if u.endswith("/me")

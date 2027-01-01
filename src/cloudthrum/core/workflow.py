@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -29,6 +31,27 @@ class WorkflowExecutionResult:
     resumed_monitoring: bool
     plan: RulePlanResult
     message: str
+
+
+def compute_plan_digest(
+    plan: RulePlanResult,
+    cfg_snap: ConfigSnapshot,
+    account_id: str,
+    drive_id: str,
+) -> str:
+    """Compute a canonical digest binding confirmation to exact plan, profile, and config."""
+    payload = {
+        "proposed_rules": list(plan.proposed_rules),
+        "additions": list(plan.additions),
+        "removals": list(plan.removals),
+        "config_sha256": cfg_snap.config_sha256,
+        "sync_list_sha256": cfg_snap.sync_list_sha256,
+        "account_id": account_id,
+        "drive_id": drive_id,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 class SelectiveSyncWorkflowCoordinator:
@@ -66,6 +89,7 @@ class SelectiveSyncWorkflowCoordinator:
         isolated_dry_run: Callable[[Path], bool],
         resync_runner: Callable[[Path], bool],
         stop_waiter: Callable[[], bool] | None = None,
+        confirmed_plan_digest: str | None = None,
     ) -> WorkflowExecutionResult:
         """Run the full end-to-end workflow against synthetic profiles/backends."""
         snapshot = self._discovery.discover_folders()
@@ -115,6 +139,18 @@ class SelectiveSyncWorkflowCoordinator:
                 plan=plan,
                 message="User confirmation required before applying changes.",
             )
+        if confirmed_plan_digest is not None:
+            actual_digest = compute_plan_digest(
+                plan, cfg_snap, expected_account_id, expected_drive_id
+            )
+            if confirmed_plan_digest != actual_digest:
+                return WorkflowExecutionResult(
+                    ok=False,
+                    backup_path=None,
+                    resumed_monitoring=False,
+                    plan=plan,
+                    message="Confirmation digest mismatch; review the updated plan before applying.",
+                )
 
         # Stop monitor before acquiring exclusive transaction lock.
         if self._controller.is_running():

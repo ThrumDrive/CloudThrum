@@ -194,27 +194,55 @@ class TransactionalConfigManager:
                     "sync_list was externally modified; refusing automatic recovery overwrite."
                 )
 
-            if phase == "ambiguous_backend_effect":
-                # Restore sync_list bytes, but keep explicit warning that backend DB may differ.
+            if phase == "config_restored_verification_pending":
+                return RecoveryOutcome(
+                    recovered=False,
+                    config_restored=False,
+                    backend_db_note=(
+                        "Configuration bytes were already restored, but backend "
+                        "consistency verification is still pending."
+                    ),
+                    message=(
+                        "Backend verification pending; monitoring remains blocked "
+                        "until resolve_verified_recovery() confirms consistency."
+                    ),
+                )
+
+            if phase in (
+                "index_rebuild_in_progress",
+                "backend_outcome_uncertain",
+                "ambiguous_backend_effect",
+                "rebuilding_index",
+            ):
+                # Restore sync_list bytes, but keep tx-state.json in
+                # config_restored_verification_pending so monitoring stays blocked.
                 tmp_restore = config_dir / f".sync_list.restore.{os.getpid()}"
                 _write_exclusive_private_bytes(tmp_restore, bak_bytes)
                 os.replace(tmp_restore, sync_list_path)
                 _fsync_dir(config_dir)
-                tx_file.unlink()
+                tx_data["phase"] = "config_restored_verification_pending"
+                tmp_tx = state_dir / f".tx-state.tmp.{os.getpid()}"
+                _write_exclusive_private_bytes(
+                    tmp_tx, (json.dumps(tx_data, indent=2) + "\n").encode("utf-8")
+                )
+                os.replace(tmp_tx, tx_file)
+                _fsync_dir(state_dir)
                 return RecoveryOutcome(
                     recovered=True,
                     config_restored=True,
                     backend_db_note=(
-                        "Ambiguous backend resync occurred; sync_list bytes were restored, "
-                        "but OneDrive's SQLite database and local files require manual verification."
+                        "Interrupted/ambiguous backend resync occurred; sync_list bytes "
+                        "were restored, but OneDrive's SQLite database and local files "
+                        "require verification before monitoring can resume."
                     ),
-                    message="Recovered sync_list after ambiguous backend outcome.",
+                    message="Restored sync_list; backend verification still pending.",
                 )
 
-            tmp_restore = config_dir / f".sync_list.restore.{os.getpid()}"
-            _write_exclusive_private_bytes(tmp_restore, bak_bytes)
-            os.replace(tmp_restore, sync_list_path)
-            _fsync_dir(config_dir)
+            if curr_sl_sha != orig_sl_sha:
+                tmp_restore = config_dir / f".sync_list.restore.{os.getpid()}"
+                _write_exclusive_private_bytes(tmp_restore, bak_bytes)
+                os.replace(tmp_restore, sync_list_path)
+                _fsync_dir(config_dir)
             tx_file.unlink()
             return RecoveryOutcome(
                 recovered=True,
@@ -224,6 +252,56 @@ class TransactionalConfigManager:
                     "and local files are not modified by restoring sync_list."
                 ),
                 message="Interrupted configuration transaction recovered from backup.",
+            )
+        finally:
+            op_lock.release()
+
+    def resolve_verified_recovery(
+        self,
+        config_dir: Path,
+        state_dir: Path,
+        verification_evidence: str,
+    ) -> RecoveryOutcome:
+        """Close a persistent recovery hold after explicit backend verification evidence."""
+        evidence = verification_evidence.strip()
+        if not evidence:
+            raise ConfigTransactionError(
+                "Explicit backend verification evidence is required to resolve recovery."
+            )
+        op_lock = self._acquire_shared_lock_and_check_backend(state_dir)
+        try:
+            tx_file = state_dir / "tx-state.json"
+            if not tx_file.exists() and not tx_file.is_symlink():
+                raise ConfigTransactionError("No pending recovery state found.")
+            tx_raw = _validate_owned_regular(tx_file, "transaction state")
+            tx_data = json.loads(tx_raw.decode("utf-8"))
+            if not isinstance(tx_data, dict):
+                raise ConfigTransactionError("Malformed tx-state.json object.")
+            if tx_data.get("phase") != "config_restored_verification_pending":
+                raise ConfigTransactionError(
+                    f"Cannot mark recovery verified from phase {tx_data.get('phase')!r}; "
+                    "run recover_interrupted_transaction() first."
+                )
+            orig_sl_sha = tx_data.get("original_sync_list_sha256", "")
+            curr_sl_bytes = _validate_owned_regular(config_dir / "sync_list", "sync_list")
+            if hashlib.sha256(curr_sl_bytes).hexdigest() != orig_sl_sha:
+                raise ConfigTransactionError(
+                    "sync_list does not match original digest during recovery verification."
+                )
+            tx_data["phase"] = "verified_complete"
+            tx_data["verification_evidence"] = evidence[:256]
+            tmp_tx = state_dir / f".tx-state.tmp.{os.getpid()}"
+            _write_exclusive_private_bytes(
+                tmp_tx, (json.dumps(tx_data, indent=2) + "\n").encode("utf-8")
+            )
+            os.replace(tmp_tx, tx_file)
+            _fsync_dir(state_dir)
+            tx_file.unlink()
+            return RecoveryOutcome(
+                recovered=True,
+                config_restored=False,
+                backend_db_note=f"Recovery verified ({evidence[:128]}).",
+                message="Backend recovery verified; monitoring may now resume.",
             )
         finally:
             op_lock.release()
@@ -292,53 +370,73 @@ class TransactionalConfigManager:
                 os.replace(tmp_tx, tx_state_path)
                 _fsync_dir(state_dir)
 
-            _write_tx_state("backup_created")
-
-            # Revalidate competing processes immediately before replacement.
-            recheck = self._inspector.check_competing()
-            if not recheck.is_clear:
-                tx_state_path.unlink()
-                raise ConfigTransactionError(
-                    f"Blocked by competing backend before replacement: {recheck.message}"
-                )
+            _write_tx_state("backup_prepared")
 
             tmp_path = snapshot.sync_list_path.with_name(f".sync_list.tmp.{os.getpid()}")
             _write_exclusive_private_bytes(tmp_path, proposed_bytes)
 
             try:
-                os.replace(tmp_path, snapshot.sync_list_path)
-                _fsync_dir(snapshot.sync_list_path.parent)
-                _write_tx_state("replaced")
-
-                if not dry_run_runner(snapshot.sync_list_path):
+                # Validate proposed rules in isolation BEFORE replacing operational sync_list.
+                _write_tx_state("validation_pending")
+                if not dry_run_runner(tmp_path):
+                    tx_state_path.unlink()
                     raise ConfigTransactionError(
-                        "Dry-run validation failed; restoring sync_list backup."
+                        "Isolated dry-run validation failed before replacement; "
+                        "operational sync_list was not modified."
                     )
 
+                # Revalidate configuration identity and competing processes immediately before replacement.
+                recheck_cfg = capture_config_snapshot(snapshot.config_path.parent)
+                if (
+                    recheck_cfg.config_sha256 != snapshot.config_sha256
+                    or recheck_cfg.sync_list_sha256 != snapshot.sync_list_sha256
+                ):
+                    tx_state_path.unlink()
+                    raise ConfigTransactionError(
+                        "Configuration changed externally before replacement; aborting."
+                    )
+                recheck = self._inspector.check_competing()
+                if not recheck.is_clear:
+                    tx_state_path.unlink()
+                    raise ConfigTransactionError(
+                        f"Blocked by competing backend before replacement: {recheck.message}"
+                    )
+
+                _write_tx_state("replacement_pending")
+                os.replace(tmp_path, snapshot.sync_list_path)
+                _fsync_dir(snapshot.sync_list_path.parent)
+                _write_tx_state("config_replaced")
+
                 if resync_runner is not None:
-                    _write_tx_state("rebuilding_index")
+                    _write_tx_state("index_rebuild_pending")
+                    _write_tx_state("index_rebuild_in_progress")
                     try:
                         resync_ok = resync_runner(snapshot.sync_list_path)
                     except Exception as resync_exc:
-                        _write_tx_state("ambiguous_backend_effect")
+                        _write_tx_state("backend_outcome_uncertain")
                         raise ConfigTransactionError(
                             f"Ambiguous backend resync interruption ({resync_exc}); "
                             "automatic retry disabled."
                         ) from resync_exc
                     if not resync_ok:
-                        _write_tx_state("ambiguous_backend_effect")
+                        _write_tx_state("backend_outcome_uncertain")
                         raise ConfigTransactionError(
                             "Backend index rebuild failed; sync_list backup preserved and "
                             "automatic monitoring resume disabled."
                         )
 
+                _write_tx_state("verified_complete")
                 tx_state_path.unlink()
             except Exception as exc:
-                # If backend resync was ambiguous, keep tx-state.json for explicit recovery.
+                # If backend resync started or outcome is uncertain, keep tx-state.json.
                 if tx_state_path.exists():
                     try:
                         st_obj = json.loads(tx_state_path.read_text(encoding="utf-8"))
-                        if st_obj.get("phase") == "ambiguous_backend_effect":
+                        if st_obj.get("phase") in (
+                            "index_rebuild_in_progress",
+                            "backend_outcome_uncertain",
+                            "config_restored_verification_pending",
+                        ):
                             raise
                     except ConfigTransactionError:
                         raise
@@ -346,12 +444,20 @@ class TransactionalConfigManager:
                         pass
 
                 try:
-                    tmp_restore = snapshot.sync_list_path.with_name(
-                        f".sync_list.restore.{os.getpid()}"
-                    )
-                    _write_exclusive_private_bytes(tmp_restore, original_bytes)
-                    os.replace(tmp_restore, snapshot.sync_list_path)
-                    _fsync_dir(snapshot.sync_list_path.parent)
+                    curr_sl_bytes = _validate_owned_regular(snapshot.sync_list_path, "sync_list")
+                    curr_sl_sha = hashlib.sha256(curr_sl_bytes).hexdigest()
+                    if curr_sl_sha not in (snapshot.sync_list_sha256, proposed_sha):
+                        raise ConfigTransactionError(
+                            "sync_list was externally modified during transaction; "
+                            "refusing automatic restoration."
+                        )
+                    if curr_sl_sha != snapshot.sync_list_sha256:
+                        tmp_restore = snapshot.sync_list_path.with_name(
+                            f".sync_list.restore.{os.getpid()}"
+                        )
+                        _write_exclusive_private_bytes(tmp_restore, original_bytes)
+                        os.replace(tmp_restore, snapshot.sync_list_path)
+                        _fsync_dir(snapshot.sync_list_path.parent)
                     if tx_state_path.exists():
                         tx_state_path.unlink()
                 except OSError as restore_exc:

@@ -137,6 +137,7 @@ class UrllibGraphTransport:
         self,
         url: str,
         cancel_event: threading.Event | None = None,
+        deadline_monotonic: float | None = None,
     ) -> dict:
         full_url = f"https://{_TRUSTED_GRAPH_HOST}{url}" if url.startswith("/") else url
         validate_graph_url(full_url)
@@ -145,6 +146,13 @@ class UrllibGraphTransport:
         for attempt in range(self._max_retries + 1):
             if cancel_event is not None and cancel_event.is_set():
                 raise DiscoveryCancelledError("Remote folder discovery was cancelled.")
+            if deadline_monotonic is not None:
+                remaining = deadline_monotonic - time.monotonic()
+                if remaining <= 0:
+                    raise DiscoveryFailedError("Graph discovery exceeded overall deadline.")
+                effective_timeout = min(self._timeout_seconds, remaining)
+            else:
+                effective_timeout = self._timeout_seconds
 
             token = self._token_provider()
             req = urllib.request.Request(
@@ -153,7 +161,7 @@ class UrllibGraphTransport:
                 method="GET",
             )
             try:
-                with opener.open(req, timeout=self._timeout_seconds) as resp:
+                with opener.open(req, timeout=effective_timeout) as resp:
                     raw = resp.read(self._max_response_bytes + 1)
                     if len(raw) > self._max_response_bytes:
                         raise DiscoveryFailedError("Graph discovery response exceeded size limit.")
@@ -165,6 +173,8 @@ class UrllibGraphTransport:
                 if exc.code in (429, 503) and attempt < self._max_retries:
                     retry_after = exc.headers.get("Retry-After", "1")
                     delay = min(5.0, float(retry_after)) if retry_after.isdigit() else 1.0
+                    if deadline_monotonic is not None and time.monotonic() + delay > deadline_monotonic:
+                        raise DiscoveryFailedError("Graph discovery exceeded overall deadline.")
                     if cancel_event is not None and cancel_event.wait(delay):
                         raise DiscoveryCancelledError("Remote folder discovery was cancelled.")
                     if cancel_event is None:

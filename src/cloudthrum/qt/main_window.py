@@ -271,10 +271,23 @@ class CloudThrumWindow(QWidget):
         """Open the M2 selective-synchronization preview dialog."""
         from cloudthrum.qt.selective_sync_dialog import SelectiveSyncDialog
 
+        current_rules: tuple[str, ...] = ()
+        sync_list = self._controller.profile.config_dir / "sync_list"
+        if sync_list.exists() and not sync_list.is_symlink():
+            try:
+                current_rules = tuple(
+                    line.strip()
+                    for line in sync_list.read_text(encoding="utf-8").splitlines()
+                    if line.strip() and not line.strip().startswith("#")
+                )
+            except OSError:
+                current_rules = ()
+
         dialog = SelectiveSyncDialog(
             discovery_provider=None,
-            current_rules=(),
+            current_rules=current_rules,
             operational_apply_enabled=False,
+            state_dir=self._controller.profile.state_dir,
             parent=self,
         )
         dialog.exec()
