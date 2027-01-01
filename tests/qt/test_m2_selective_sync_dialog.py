@@ -242,6 +242,7 @@ class M2DialogTests(unittest.TestCase):
 
                 dialog.disconnect_microsoft_account()
                 self.assertIsNone(store.load())
+                self.assertEqual(dialog.tree.topLevelItemCount(), 0)
                 self.assertIn("Not connected", dialog.account_label.text())
                 self.assertIn("/Documents", dialog.preview_box.toPlainText())
             finally:
@@ -302,6 +303,32 @@ class M2DialogTests(unittest.TestCase):
                 self.assertIn("Not connected", dialog.account_label.text())
                 self.assertIsNone(store.load())
                 self.assertFalse(dialog.apply_button.isEnabled())
+            finally:
+                dialog.close()
+
+    def test_readonly_qualification_entry_point_does_not_start_backend_or_lock(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from cloudthrum.app import build_readonly_qualification_dialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "cfg"
+            state_dir = Path(tmp) / "state"
+            cfg_dir.mkdir()
+            state_dir.mkdir(mode=0o700)
+            (cfg_dir / "sync_list").write_text("/Documents\n/Work\n", encoding="utf-8")
+
+            _app, dialog = build_readonly_qualification_dialog(
+                config_dir=cfg_dir,
+                state_dir=state_dir,
+                client_id="synthetic-c5a-client",
+            )
+            try:
+                self.assertFalse(dialog.apply_button.isEnabled())
+                self.assertIn("/Documents", dialog.preview_box.toPlainText())
+                self.assertIn("/Work", dialog.preview_box.toPlainText())
+                self.assertFalse((state_dir / "cloudthrum.lock").exists())
+                self.assertFalse((state_dir / "tx-state.json").exists())
             finally:
                 dialog.close()
 

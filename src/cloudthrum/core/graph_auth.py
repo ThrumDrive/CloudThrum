@@ -336,7 +336,11 @@ class PrivateTokenStore:
             if lst.st_size > _MAX_AUTH_RESPONSE_BYTES:
                 raise AuthError("Stored Graph token file exceeds safe size.")
 
-            flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
+            flags = os.O_RDONLY
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            if hasattr(os, "O_NONBLOCK"):
+                flags |= os.O_NONBLOCK
             fd = os.open(self._token_file, flags)
             try:
                 fst = os.fstat(fd)

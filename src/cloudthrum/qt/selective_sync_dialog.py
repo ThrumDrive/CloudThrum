@@ -396,6 +396,16 @@ class SelectiveSyncDialog(QDialog):
             self._auth_manager.disconnect()
         if not self._injected_provider:
             self._provider = None
+        self._model = FolderSelectionModel(
+            snapshot=None,
+            current_sync_paths=set(self._current_rules),
+        )
+        self._items_by_path.clear()
+        self._suppress_item_changed = True
+        try:
+            self.tree.clear()
+        finally:
+            self._suppress_item_changed = False
         self._sync_auth_ui(None)
         self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
         self.source_label.setText(
@@ -413,9 +423,22 @@ class SelectiveSyncDialog(QDialog):
         self.connect_button.setEnabled(True)
         self.cancel_auth_button.setEnabled(False)
         if identity is None:
+            if not self._injected_provider:
+                self._provider = None
+            self._model = FolderSelectionModel(
+                snapshot=None,
+                current_sync_paths=set(self._current_rules),
+            )
+            self._items_by_path.clear()
+            self._suppress_item_changed = True
+            try:
+                self.tree.clear()
+            finally:
+                self._suppress_item_changed = False
             self._sync_auth_ui(None)
             self.set_workflow_stage(WorkflowStage.AUTH_REQUIRED)
             self.source_label.setText(error or "Microsoft account sign-in failed.")
+            self._update_preview()
             return
 
         if not self._injected_provider and self._auth_manager is not None:
