@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +14,7 @@ from PyQt6.QtWidgets import QApplication
 
 from cloudthrum.core.controller import MonitorController
 from cloudthrum.core.discovery import (
+    DiscoveryCancelledError,
     DiscoverySnapshot,
     FixtureDiscoveryProvider,
     RemoteFolderNode,
@@ -20,7 +23,10 @@ from cloudthrum.core.process_check import ProcessCheckResult, ProcessCheckStatus
 from cloudthrum.core.profile import default_personal_profile
 from cloudthrum.qt.main_window import CloudThrumWindow
 from cloudthrum.qt.process_adapter import QtBackendProcess
-from cloudthrum.qt.selective_sync_dialog import SelectiveSyncDialog
+from cloudthrum.qt.selective_sync_dialog import (
+    SelectiveSyncDialog,
+    format_storage_bytes,
+)
 
 
 class _ClearInspector:
@@ -51,12 +57,47 @@ class M2DialogTests(unittest.TestCase):
             operational_apply_enabled=False,
         )
         try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not dialog.refresh_button.isEnabled():
+                self._app.processEvents()
+                time.sleep(0.02)
             self.assertFalse(dialog.apply_button.isEnabled())
             self.assertIn("/Googlebook-Sync-Test/", dialog.preview_box.toPlainText())
             dialog.search_input.setText("Sub")
             self._app.processEvents()
             dialog.discard_changes()
             self.assertFalse(dialog.apply_button.isEnabled())
+        finally:
+            dialog.close()
+
+    def test_async_discovery_cancellation_and_human_readable_preview(self) -> None:
+        self.assertEqual(format_storage_bytes(None), "Unknown")
+        self.assertEqual(format_storage_bytes(2048), "2.0 KB")
+
+        entered = threading.Event()
+
+        class _SlowProvider:
+            def discover_folders(self, cancel_event=None, on_progress=None):
+                entered.set()
+                while cancel_event is not None and not cancel_event.is_set():
+                    time.sleep(0.02)
+                raise DiscoveryCancelledError("cancelled")
+
+        dialog = SelectiveSyncDialog(
+            discovery_provider=_SlowProvider(),
+            current_rules=("/Googlebook-Sync-Test/",),
+            local_available_paths=None,
+        )
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not entered.is_set():
+                self._app.processEvents()
+                time.sleep(0.02)
+            self.assertTrue(entered.is_set())
+            dialog.cancel_discovery()
+            self._app.processEvents()
+            self.assertTrue(dialog.refresh_button.isEnabled())
+            self.assertIn("cancelled", dialog.source_label.text().lower())
         finally:
             dialog.close()
 

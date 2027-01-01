@@ -20,6 +20,7 @@ class RulePlanResult:
     additions: tuple[str, ...]
     removals: tuple[str, ...]
     requires_resync: bool
+    effective_scope_changed: bool
     warnings: tuple[str, ...]
     errors: tuple[str, ...]
     consequences: tuple[str, ...]
@@ -31,8 +32,8 @@ def validate_m2_folder_rule_path(raw_path: str) -> tuple[str | None, str]:
     norm = normalize_remote_folder_path(raw_path)
     if norm == "/" or not norm.startswith("/"):
         return None, f"Cannot select root '/' directly as a selective folder rule: {raw_path!r}"
-    if norm.startswith("!"):
-        return None, f"Negative rules are not permitted in positive folder selection: {raw_path!r}"
+    if norm.startswith("!") or norm.startswith("-"):
+        return None, f"Exclusion rules are not permitted in positive folder selection: {raw_path!r}"
     if ".." in norm.split("/"):
         return None, f"Path traversal ('..') is forbidden in folder rule: {raw_path!r}"
     if _UNSAFE_RULE_CHARS_RE.search(norm):
@@ -42,12 +43,25 @@ def validate_m2_folder_rule_path(raw_path: str) -> tuple[str | None, str]:
     return f"{norm}/", ""
 
 
+def _collapse_nested_rules(rules: list[str]) -> tuple[str, ...]:
+    deduped: list[str] = []
+    for rule in sorted(set(rules)):
+        if any(rule.startswith(parent) for parent in deduped):
+            continue
+        deduped.append(rule)
+    return tuple(deduped)
+
+
 def plan_sync_rules(
     snapshot: DiscoverySnapshot | None,
     current_rules: tuple[str, ...] | list[str],
     selected_paths: set[str] | frozenset[str],
+    blocked_exclusions: dict[str, str] | None = None,
     expected_config_sha256: str | None = None,
     actual_config_sha256: str | None = None,
+    expected_account_id: str | None = None,
+    expected_drive_id: str | None = None,
+    require_authoritative_inventory: bool = False,
     now: datetime | None = None,
     max_inventory_age: timedelta = timedelta(hours=1),
 ) -> RulePlanResult:
@@ -73,6 +87,19 @@ def plan_sync_rules(
             "Refresh and review again before applying."
         )
 
+    if blocked_exclusions:
+        errors.extend(blocked_exclusions.values())
+
+    if snapshot is not None:
+        if expected_account_id is not None and snapshot.account_id != expected_account_id:
+            errors.append(
+                "Remote folder inventory account does not match the active profile account."
+            )
+        if expected_drive_id is not None and snapshot.drive_id != expected_drive_id:
+            errors.append(
+                "Remote folder inventory drive does not match the active profile drive."
+            )
+
     if snapshot is None or not snapshot.is_complete or not snapshot.nodes:
         if set(selected_norm) != set(current_norm):
             errors.append(
@@ -83,41 +110,69 @@ def plan_sync_rules(
             warnings.append("Remote folder inventory is unavailable or incomplete.")
     else:
         check_now = now if now is not None else datetime.now(timezone.utc)
-        if snapshot.source_kind == "cached":
-            warnings.append(
-                "Showing cached folder inventory; refresh to verify current remote folders."
+        if snapshot.source_kind != "remote_live":
+            msg = (
+                f"Inventory provenance is '{snapshot.source_kind}'; live remote discovery "
+                "is required before applying changes."
             )
+            if require_authoritative_inventory:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
         if check_now - snapshot.fetched_at > max_inventory_age:
-            warnings.append(
-                "Remote folder inventory may be stale; refresh before applying changes."
-            )
+            msg = "Remote folder inventory is stale; refresh before applying changes."
+            if require_authoritative_inventory:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
 
-    # Validate every selected path.
     validated_paths: list[str] = []
+    lower_seen: dict[str, str] = {}
     for path in selected_norm:
         rule, err = validate_m2_folder_rule_path(path)
         if rule is None:
             errors.append(err)
-        else:
-            validated_paths.append(rule)
+            continue
+        low = rule.lower()
+        if low in lower_seen and lower_seen[low] != rule:
+            errors.append(
+                f"Case-colliding folder rules '{lower_seen[low]}' and '{rule}' "
+                "are ambiguous on OneDrive."
+            )
+            continue
+        lower_seen[low] = rule
+        validated_paths.append(rule)
 
     if not validated_paths:
         errors.append(
-            "At least one folder must remain selected; full-account or empty selection is blocked."
+            "No folders are selected. OneDrive treats an empty sync_list as full-account "
+            "synchronization; stop monitoring instead of writing an empty sync_list."
         )
 
-    # Collapse redundant nested rules when an ancestor folder is already included.
-    deduped_rules: list[str] = []
-    for rule in sorted(set(validated_paths)):
-        if any(rule.startswith(parent) for parent in deduped_rules):
-            continue
-        deduped_rules.append(rule)
+    proposed_rules = _collapse_nested_rules(validated_paths)
+    current_effective = _collapse_nested_rules([f"{p}/" for p in current_norm])
 
-    current_rule_set = {f"{p}/" for p in current_norm}
-    proposed_set = set(deduped_rules)
+    current_rule_set = set(current_effective)
+    proposed_set = set(proposed_rules)
     additions = tuple(sorted(proposed_set - current_rule_set))
     removals = tuple(sorted(current_rule_set - proposed_set))
-    requires_resync = proposed_set != current_rule_set
+    effective_scope_changed = proposed_rules != current_effective
+    requires_resync = effective_scope_changed
+
+    if snapshot is not None and snapshot.is_complete and snapshot.nodes and additions:
+        known_rules = {
+            f"{normalize_remote_folder_path(n.path)}/" for n in snapshot.nodes
+        }
+        missing_additions = [r for r in additions if r not in known_rules]
+        if missing_additions:
+            msg = (
+                "Selected folder(s) not present in verified remote inventory: "
+                + ", ".join(missing_additions)
+            )
+            if require_authoritative_inventory:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
 
     if additions:
         consequences.append(
@@ -130,7 +185,8 @@ def plan_sync_rules(
         )
     if requires_resync:
         consequences.append(
-            "OneDrive v2.5.12 requires a full --resync after changing sync_list rules."
+            "Changing synchronized folders requires rebuilding the synchronization index "
+            "(OneDrive v2.5.12 --resync)."
         )
     consequences.append("Loose files in the sync root remain excluded (sync_root_files=false).")
 
@@ -146,10 +202,11 @@ def plan_sync_rules(
 
     return RulePlanResult(
         ok=len(errors) == 0,
-        proposed_rules=tuple(deduped_rules),
+        proposed_rules=proposed_rules,
         additions=additions,
         removals=removals,
         requires_resync=requires_resync,
+        effective_scope_changed=effective_scope_changed,
         warnings=tuple(warnings),
         errors=tuple(errors),
         consequences=tuple(consequences),

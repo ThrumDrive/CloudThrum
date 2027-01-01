@@ -1,4 +1,4 @@
-"""Hierarchical folder selection model with parent-child consistency."""
+"""Hierarchical folder selection model with safe partial-exclusion guards."""
 
 from __future__ import annotations
 
@@ -19,6 +19,14 @@ class SelectionState(Enum):
     PARTIAL = "partial"
 
 
+class LocalAvailability(Enum):
+    """Known vs unknown local availability of a folder's contents."""
+
+    UNKNOWN = "unknown"
+    AVAILABLE = "available"
+    CLOUD_ONLY = "cloud_only"
+
+
 class FolderSelectionModel:
     """Manages hierarchical folder selections, pending diffs, filtering, and refresh."""
 
@@ -26,18 +34,21 @@ class FolderSelectionModel:
         self,
         snapshot: DiscoverySnapshot | None = None,
         current_sync_paths: set[str] | frozenset[str] = (),
-        local_available_paths: set[str] | frozenset[str] = (),
+        local_available_paths: set[str] | frozenset[str] | None = None,
     ) -> None:
         self._snapshot = snapshot
         self._current_sync = {
             normalize_remote_folder_path(p) for p in current_sync_paths if p.strip()
         }
         self._pending_selected: set[str] = set(self._current_sync)
-        self._local_available = {
-            normalize_remote_folder_path(p) for p in local_available_paths if p.strip()
-        }
+        self._local_available: set[str] | None = (
+            {normalize_remote_folder_path(p) for p in local_available_paths if p.strip()}
+            if local_available_paths is not None
+            else None
+        )
         self._nodes_by_path: dict[str, RemoteFolderNode] = {}
         self._children_by_parent: dict[str, list[RemoteFolderNode]] = {}
+        self._blocked_exclusions: dict[str, str] = {}
         if snapshot is not None:
             self._index_snapshot(snapshot)
 
@@ -56,9 +67,49 @@ class FolderSelectionModel:
         """Return paths currently selected by the user (pending + retained)."""
         return frozenset(self._pending_selected)
 
+    @property
+    def blocked_exclusions(self) -> dict[str, str]:
+        """Return child exclusions blocked because they cannot be safely represented."""
+        return dict(self._blocked_exclusions)
+
+    def unrepresented_current_rules(self) -> tuple[str, ...]:
+        """Return existing rules not present in the current discovery snapshot."""
+        if not self._nodes_by_path:
+            return tuple(sorted(self._current_sync))
+        return tuple(
+            sorted(p for p in self._current_sync if p not in self._nodes_by_path)
+        )
+
+    def missing_pending_paths(self) -> tuple[str, ...]:
+        """Return pending selections not found in the current discovery snapshot."""
+        if not self._nodes_by_path:
+            return ()
+        return tuple(
+            sorted(p for p in self._pending_selected if p not in self._nodes_by_path)
+        )
+
+    def local_availability(self, path: str) -> LocalAvailability:
+        """Return AVAILABLE, CLOUD_ONLY, or UNKNOWN for `path`."""
+        if self._local_available is None:
+            return LocalAvailability.UNKNOWN
+        norm = normalize_remote_folder_path(path)
+        if norm in self._local_available:
+            return LocalAvailability.AVAILABLE
+        return LocalAvailability.CLOUD_ONLY
+
     def is_locally_available(self, path: str) -> bool:
-        """Return True if the folder's contents are recorded as available locally."""
-        return normalize_remote_folder_path(path) in self._local_available
+        """Return True only when local availability is known to be AVAILABLE."""
+        return self.local_availability(path) == LocalAvailability.AVAILABLE
+
+    def is_implicitly_included(self, path: str) -> bool:
+        """Return True if an ancestor of `path` is explicitly selected."""
+        norm = normalize_remote_folder_path(path)
+        parts = [p for p in norm.split("/") if p]
+        for depth in range(1, len(parts)):
+            ancestor = "/" + "/".join(parts[:depth])
+            if ancestor in self._pending_selected:
+                return True
+        return False
 
     def is_currently_synchronized(self, path: str) -> bool:
         """Return True if the folder is in the active `sync_list`."""
@@ -76,7 +127,7 @@ class FolderSelectionModel:
     def selection_state(self, path: str) -> SelectionState:
         """Return SELECTED, PARTIAL, or UNSELECTED for `path`."""
         norm = normalize_remote_folder_path(path)
-        if norm in self._pending_selected:
+        if norm in self._pending_selected or self.is_implicitly_included(norm):
             return SelectionState.SELECTED
         prefix = norm + "/"
         if any(sel.startswith(prefix) for sel in self._pending_selected):
@@ -84,46 +135,45 @@ class FolderSelectionModel:
         return SelectionState.UNSELECTED
 
     def set_selected(self, path: str, selected: bool) -> None:
-        """Toggle `path` and its descendants consistently."""
+        """Toggle `path` safely, blocking unsafe partial-parent exclusions."""
         norm = normalize_remote_folder_path(path)
         if norm == "/":
             return
 
         descendants = self._descendant_paths(norm)
         if selected:
+            self._blocked_exclusions.pop(norm, None)
             self._pending_selected.add(norm)
-            self._pending_selected.update(descendants)
-        else:
-            self._pending_selected.discard(norm)
             self._pending_selected.difference_update(descendants)
-            # If an ancestor was selected, break it down into sibling selections
-            # so deselecting a single child does not silently drop siblings.
-            self._split_selected_ancestors_excluding(norm)
+            return
+
+        if self.is_implicitly_included(norm):
+            # Deselecting a child of an already-selected parent cannot be represented
+            # safely via positive-only rules without omitting loose files in the parent.
+            self._blocked_exclusions[norm] = (
+                f"Cannot exclude '{norm}' while its parent folder remains selected "
+                "without risking omission of files stored directly in the parent. "
+                "Deselect the parent folder and select individual subfolders instead."
+            )
+            return
+
+        self._blocked_exclusions.pop(norm, None)
+        self._pending_selected.discard(norm)
+        self._pending_selected.difference_update(descendants)
 
     def discard_changes(self) -> None:
         """Revert all unapplied selections back to `current_sync_paths`."""
         self._pending_selected = set(self._current_sync)
+        self._blocked_exclusions.clear()
 
     def refresh_inventory(self, new_snapshot: DiscoverySnapshot) -> None:
-        """Update inventory while preserving valid pending selections.
+        """Update inventory while preserving pending selections (even if missing/renamed).
 
         Never interprets an empty or incomplete snapshot as authorization to
         remove existing synchronization selections.
         """
         self._snapshot = new_snapshot
         self._index_snapshot(new_snapshot)
-
-        if not new_snapshot.is_complete or not new_snapshot.nodes:
-            # Preserve existing selections safely when inventory is empty/incomplete.
-            return
-
-        known_paths = set(self._nodes_by_path.keys())
-        preserved = {
-            p
-            for p in self._pending_selected
-            if p in known_paths or p in self._current_sync
-        }
-        self._pending_selected = preserved
 
     def filter_visible_paths(self, query: str) -> set[str]:
         """Return paths matching `query` plus all of their ancestor paths."""
@@ -169,16 +219,3 @@ class FolderSelectionModel:
     def _descendant_paths(self, parent_path: str) -> set[str]:
         prefix = parent_path + "/"
         return {p for p in self._nodes_by_path if p.startswith(prefix)}
-
-    def _split_selected_ancestors_excluding(self, excluded_path: str) -> None:
-        parts = [p for p in excluded_path.split("/") if p]
-        for depth in range(1, len(parts)):
-            ancestor = "/" + "/".join(parts[:depth])
-            if ancestor in self._pending_selected:
-                self._pending_selected.discard(ancestor)
-                for child in self._children_by_parent.get(ancestor, ()):
-                    if child.path != excluded_path and not excluded_path.startswith(
-                        child.path + "/"
-                    ):
-                        self._pending_selected.add(child.path)
-                        self._pending_selected.update(self._descendant_paths(child.path))

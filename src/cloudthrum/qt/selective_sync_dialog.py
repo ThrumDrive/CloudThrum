@@ -1,8 +1,12 @@
-"""M2 graphical folder-selection and preview dialog (warm-neutral, preview-safe)."""
+"""M2 graphical folder-selection and preview dialog with async discovery."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -17,19 +21,44 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from cloudthrum.core.discovery import DiscoverySnapshot, RemoteFolderDiscoveryProvider
+from cloudthrum.core.discovery import (
+    DiscoveryCancelledError,
+    DiscoverySnapshot,
+    RemoteFolderDiscoveryProvider,
+)
 from cloudthrum.core.rule_planner import RulePlanResult, plan_sync_rules
-from cloudthrum.core.selection import FolderSelectionModel, SelectionState
+from cloudthrum.core.selection import (
+    FolderSelectionModel,
+    LocalAvailability,
+    SelectionState,
+)
+
+
+def format_storage_bytes(num_bytes: int | None) -> str:
+    """Format a byte count into human-readable storage units."""
+    if num_bytes is None:
+        return "Unknown"
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num_bytes} B"
 
 
 class SelectiveSyncDialog(QDialog):
-    """Graphical folder-selection, review, and preview workflow for M2."""
+    """Graphical folder-selection, async discovery, and preview workflow for M2."""
+
+    _discovery_done = pyqtSignal(int, object, str)
+    _discovery_progress = pyqtSignal(int, int)
 
     def __init__(
         self,
         discovery_provider: RemoteFolderDiscoveryProvider | None = None,
         current_rules: tuple[str, ...] = (),
-        local_available_paths: tuple[str, ...] = (),
+        local_available_paths: tuple[str, ...] | None = None,
         operational_apply_enabled: bool = False,
         parent: QWidget | None = None,
     ) -> None:
@@ -40,14 +69,26 @@ class SelectiveSyncDialog(QDialog):
         self._model = FolderSelectionModel(
             snapshot=None,
             current_sync_paths=set(current_rules),
-            local_available_paths=set(local_available_paths),
+            local_available_paths=(
+                set(local_available_paths) if local_available_paths is not None else None
+            ),
         )
         self._items_by_path: dict[str, QTreeWidgetItem] = {}
         self._suppress_item_changed = False
+        self._closed = False
+        self._discovery_generation = 0
+        self._cancel_event: threading.Event | None = None
+        self._executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="cloudthrum-m2-discovery",
+        )
+
+        self._discovery_done.connect(self._handle_discovery_done)
+        self._discovery_progress.connect(self._handle_discovery_progress)
 
         self.setWindowTitle("CloudThrum — Manage Synchronized Folders")
         self.setMinimumSize(520, 440)
-        self.resize(720, 580)
+        self.resize(740, 600)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
@@ -75,13 +116,18 @@ class SelectiveSyncDialog(QDialog):
         self.refresh_button.clicked.connect(self.refresh_folders)
         top_bar.addWidget(self.refresh_button)
 
+        self.cancel_discovery_button = QPushButton("Cancel")
+        self.cancel_discovery_button.setEnabled(False)
+        self.cancel_discovery_button.clicked.connect(self.cancel_discovery)
+        top_bar.addWidget(self.cancel_discovery_button)
+
         self.discard_button = QPushButton("Discard changes")
         self.discard_button.clicked.connect(self.discard_changes)
         top_bar.addWidget(self.discard_button)
         layout.addLayout(top_bar)
 
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Folder", "Sync status", "Local"])
+        self.tree.setHeaderLabels(["Folder", "Sync status", "Local availability", "Size"])
         self.tree.setAccessibleName("Remote folder hierarchy")
         self.tree.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.tree, 2)
@@ -116,22 +162,78 @@ class SelectiveSyncDialog(QDialog):
             self._update_preview()
 
     def refresh_folders(self) -> None:
-        """Fetch remote/fixture inventory and rebuild tree preserving pending choices."""
-        if self._provider is None:
+        """Start asynchronous folder discovery with cancellation & late-result fencing."""
+        if self._provider is None or self._closed:
             return
-        try:
-            snapshot = self._provider.discover_folders()
-        except Exception as exc:
-            self.source_label.setText(f"Discovery unavailable: {exc}")
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+
+        self._discovery_generation += 1
+        generation = self._discovery_generation
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        self.refresh_button.setEnabled(False)
+        self.cancel_discovery_button.setEnabled(True)
+        self.source_label.setText("Discovering remote folders...")
+
+        provider = self._provider
+
+        def _worker() -> None:
+            try:
+                snap = provider.discover_folders(
+                    cancel_event=cancel_event,
+                    on_progress=lambda count: self._discovery_progress.emit(
+                        generation, count
+                    ),
+                )
+                self._discovery_done.emit(generation, snap, "")
+            except DiscoveryCancelledError:
+                self._discovery_done.emit(generation, None, "Discovery cancelled.")
+            except Exception as exc:
+                self._discovery_done.emit(generation, None, f"Discovery failed: {exc}")
+
+        self._executor.submit(_worker)
+
+    def cancel_discovery(self) -> None:
+        """Cancel in-flight folder discovery."""
+        self._discovery_generation += 1
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+            self._cancel_event = None
+        self.refresh_button.setEnabled(True)
+        self.cancel_discovery_button.setEnabled(False)
+        self.source_label.setText("Folder discovery cancelled.")
+
+    def _handle_discovery_progress(self, generation: int, count: int) -> None:
+        if self._closed or generation != self._discovery_generation:
             return
-        self.load_snapshot(snapshot)
+        self.source_label.setText(f"Discovering remote folders ({count} found)...")
+
+    def _handle_discovery_done(
+        self, generation: int, snapshot: DiscoverySnapshot | None, error: str
+    ) -> None:
+        if self._closed or generation != self._discovery_generation:
+            return
+        self._cancel_event = None
+        self.refresh_button.setEnabled(True)
+        self.cancel_discovery_button.setEnabled(False)
+        if snapshot is not None:
+            self.load_snapshot(snapshot)
+        else:
+            self.source_label.setText(error or "Folder discovery unavailable.")
 
     def load_snapshot(self, snapshot: DiscoverySnapshot) -> None:
         """Load a DiscoverySnapshot into the selection model and tree."""
         self._model.refresh_inventory(snapshot)
-        source_desc = "Cached" if snapshot.source_kind == "cached" else "Current"
+        if snapshot.source_kind == "synthetic":
+            provenance = "Synthetic preview only (not your actual OneDrive account)"
+        elif snapshot.source_kind == "cached":
+            provenance = "Cached folder inventory (refresh for live status)"
+        else:
+            provenance = "Live remote folder inventory"
+        completeness = "" if snapshot.is_complete else " — INCOMPLETE"
         self.source_label.setText(
-            f"{source_desc} folder inventory ({len(snapshot.nodes)} folders)."
+            f"{provenance}{completeness}: {len(snapshot.nodes)} folders."
         )
         self._rebuild_tree()
         self._update_preview()
@@ -148,6 +250,8 @@ class SelectiveSyncDialog(QDialog):
             snapshot=self._model.snapshot,
             current_rules=self._current_rules,
             selected_paths=self._model.pending_selected_paths,
+            blocked_exclusions=self._model.blocked_exclusions,
+            require_authoritative_inventory=self._operational_apply_enabled,
         )
 
     def _rebuild_tree(self) -> None:
@@ -163,6 +267,7 @@ class SelectiveSyncDialog(QDialog):
                 item.setText(0, node.name)
                 item.setData(0, Qt.ItemDataRole.UserRole, node.path)
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setText(3, format_storage_bytes(node.size_bytes))
                 self._items_by_path[node.path] = item
             self.tree.expandAll()
             self._sync_tree_check_states()
@@ -187,16 +292,24 @@ class SelectiveSyncDialog(QDialog):
                         if state != SelectionState.UNSELECTED
                         else "Pending removal"
                     )
+                elif state == SelectionState.PARTIAL:
+                    sync_text = "Partial (subfolders)"
                 else:
                     sync_text = (
-                        "Pending add"
+                        "Pending addition"
                         if state == SelectionState.SELECTED
-                        else "Excluded"
+                        else "Not synchronized"
                     )
                 item.setText(1, sync_text)
-                item.setText(
-                    2, "Available" if self._model.is_locally_available(path) else "Cloud-only"
-                )
+
+                avail = self._model.local_availability(path)
+                if avail == LocalAvailability.AVAILABLE:
+                    avail_text = "On this device"
+                elif avail == LocalAvailability.CLOUD_ONLY:
+                    avail_text = "Online only"
+                else:
+                    avail_text = "Unknown"
+                item.setText(2, avail_text)
         finally:
             self._suppress_item_changed = False
 
@@ -219,25 +332,36 @@ class SelectiveSyncDialog(QDialog):
     def _update_preview(self) -> None:
         plan = self.current_plan()
         lines: list[str] = [
-            f"Current scope: {', '.join(self._current_rules) or '(none)'}",
-            f"Additions: {', '.join(plan.additions) or '(none)'}",
-            f"Removals: {', '.join(plan.removals) or '(none)'}",
-            f"Requires --resync: {'Yes' if plan.requires_resync else 'No'}",
+            f"Currently synchronized: {', '.join(self._current_rules) or '(none)'}",
+            f"Pending additions: {', '.join(plan.additions) or '(none)'}",
+            f"Pending removals: {', '.join(plan.removals) or '(none)'}",
+            f"Index rebuild (resync) required: {'Yes' if plan.requires_resync else 'No'}",
         ]
         if plan.estimated_added_bytes is not None:
-            lines.append(f"Estimated added size: {plan.estimated_added_bytes} bytes")
+            lines.append(
+                f"Estimated download size: {format_storage_bytes(plan.estimated_added_bytes)}"
+            )
         for msg in plan.warnings:
-            lines.append(f"Warning: {msg}")
+            lines.append(f"Notice: {msg}")
         for msg in plan.errors:
             lines.append(f"Blocked: {msg}")
         for msg in plan.consequences:
-            lines.append(f"Note: {msg}")
+            lines.append(f"Impact: {msg}")
         if not self._operational_apply_enabled:
             lines.append(
-                "Operational Apply is disabled in M2 preview mode until backend "
-                "discovery and resync recovery are independently approved."
+                "Applying changes is disabled in M2 preview mode until live "
+                "account discovery and index-rebuild recovery are approved."
             )
         self.preview_box.setPlainText("\n".join(lines))
         self.apply_button.setEnabled(
             self._operational_apply_enabled and plan.ok and plan.requires_resync
         )
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._closed = True
+        self._discovery_generation += 1
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+            self._cancel_event = None
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        super().closeEvent(event)
