@@ -43,13 +43,20 @@ Pinned upstream source: `abbb800775e61508fb6283dfd87cf81d8c2b1f37` (`v2.5.12`).
 
 ## 3. Isolated `rclone` Discovery Policy (`v1.76.1`, `90b51bb9bccc1df9ab0edb9524b30345315ab00b`)
 
+### Contract Status Distinction
+- **Implemented synthetic contracts:** `identity_evidence.py` (`VerifiedBindingContext`, `TrustModel`, `evaluate_resource_and_profile_binding`), `discovery_contracts.py` (`parse_validated_lazy_listing`, `classify_discovery_evidence`, `build_manual_fallback_listing`, `graph_snapshot_to_lazy_listing`), and `provider_adapters.py` (`RcloneInvocationPolicy`, `RcloneInvocationSpec`, `build_rclone_lsjson_argv`, `parse_rclone_lsjson_payload`, `AbrauneggDiagnosticSnapshot`).
+- **Unverified real-provider behavior:** Actual `rclone v1.76.1` runtime `lsjson` output, real Microsoft OAuth token grants under `rclone`, and real `onedrive` identity attestation have **not** been executed or verified against live accounts.
+- **Proposed upstream interfaces:** Section 2 (`--display-identity-json` and lazy single-parent browsing).
+- **Remaining operational blockers:** No actual provider currently supplies independently attested resource binding + organizational policy compliance, and the backend safety qualification track (Section 4) remains pending.
+
+### Mandatory Policy Safeguards
 - **Proposed reduced scope set:** `Files.Read offline_access` (subject to actual provider grant verification).
-- **Mandatory safeguards (enforced in `RcloneInvocationPolicy` & `validate_rclone_policy_and_command`):**
-  - `disable_site_permission = false` and explicit omission of `Sites.*` scopes.
-  - Reject broad cached grants (`*ReadWrite*`, `*.All`, `Sites.*`, `FullControl`) and unknown/missing effective grants even in preview-only mode.
-  - Forbid SharePoint-host `.default` token derivation, client-credentials flow, and alternate resource-token acquisition.
-  - Never borrow rclone's application identity inside CloudThrum or reuse credentials across providers.
-  - Separate protected rclone config profile; fixed `rclone lsjson` allowlist only; no shell interpolation, no RC server, and no `mount`/`sync`/`bisync`/`copy`/`move`/`delete`.
+- **Enforced in `RcloneInvocationPolicy` / `build_rclone_lsjson_argv` / `validate_rclone_scopes`:**
+  - `disable_site_permission = false` and exact requested-scope allowlist (`Files.Read`, `offline_access`).
+  - Exact effective-grant allowlist rejecting any unexpected or broad cached grants (`*ReadWrite*`, `*.All`, `Sites.*`, etc.) and unknown/missing grants even in preview-only mode.
+  - Forbid SharePoint-host `.default` token derivation, client-credentials flow, alternate resource-token acquisition, and environment-based policy overrides.
+  - Construct exact fixed `rclone lsjson --config <protected> --dirs-only --max-depth 1 <remote>:<path>` argument vector from typed inputs; reject unapproved executables, remotes, config paths, option injection, and shell metacharacters.
+  - `parse_rclone_lsjson_payload()` validates only actual `rclone lsjson` fields (`Path`, `Name`, `Size`, `MimeType`, `ModTime`, `IsDir`, `ID`), marks entries `CACHED` (never promoting caller-provided drive IDs to `AUTHENTICATED`), and returns `PARTIAL` status.
 
 ## 4. Separate Backend Safety Qualification Track
 
